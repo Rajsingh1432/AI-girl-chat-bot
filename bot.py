@@ -61,7 +61,8 @@ GROUP_REPLY_CHANCE = float(os.getenv("GROUP_REPLY_CHANCE", "1.0"))
 # Kaafi din baad gayab user ko DM me yaad dilana (Nova jaisa "VPS ka kya hua?")
 PROACTIVE_CHECKINS = os.getenv("PROACTIVE_CHECKINS", "1") == "1"
 WELCOME_IMAGE_URL = os.getenv("WELCOME_IMAGE_URL", "https://ibb.co/7H2zgCT")
-MAX_HISTORY_MESSAGES = 20
+MAX_HISTORY_MESSAGES = int(os.getenv("MAX_HISTORY_MESSAGES", "14"))  # har request me bheji jaati hai, isliye token bachane ko kam
+SUMMARY_EVERY = int(os.getenv("SUMMARY_EVERY", "8"))
 # Sneha ke cute voice notes (pyaar bhari baatein / special moments pe)
 VOICE_REPLIES = os.getenv("VOICE_REPLIES", "1") == "1"
 VOICE_COOLDOWN = int(os.getenv("VOICE_COOLDOWN", "300"))  # ek user ko 5 min me max ek voice
@@ -109,32 +110,54 @@ MAX_CONCURRENT_REQUESTS = 30
 MIN_DISPATCH_GAP = 0.1
 DISPATCH_JITTER = 0.05
 
-_key_cooldowns = {}
-_key_usage = {i: [] for i in range(len(clients))}  # har entry mutable [time, tokens]
-daily_requests = [0] * len(clients)
-daily_tokens = [0] * len(clients)
+# Groq ka quota MODEL ke hisaab se alag hota hai, isliye har model ka apna hisaab (pehle sab ek me mix tha,
+# 20b ke summary/gender tokens 120b ke daily limit me gin jaate the aur keys jaldi "full" dikhti thi).
+class _ModelState:
+    def __init__(self):
+        n = len(clients)
+        self.cooldowns = {}
+        self.usage = {i: [] for i in range(n)}  # har entry mutable [time, tokens]
+        self.req = [0] * n
+        self.tok = [0] * n
+        self.c429 = [0] * n
+
+
+_models = {}
+_tag_stats = {}      # tag -> [requests, tokens] (aaj ke)
+_reject_count = {}   # reason -> count (aaj ke)
+
+
+def ms(model: str = None) -> _ModelState:
+    model = model or CHAT_MODEL
+    st = _models.get(model)
+    if st is None:
+        st = _models[model] = _ModelState()
+    return st
+
+
 last_reset_day = time.strftime("%Y%m%d")
-_key_429_counts = [0] * len(clients)
 _concurrency_semaphore = asyncio.Semaphore(MAX_CONCURRENT_REQUESTS)
 _global_request_lock = asyncio.Lock()
 _last_dispatch_time = 0.0
 
 
-def _clean_key_usage(idx, now):
-    _key_usage[idx] = [e for e in _key_usage[idx] if now - e[0] < 60]
+def _clean_key_usage(idx, now, model=None):
+    st = ms(model)
+    st.usage[idx] = [e for e in st.usage[idx] if now - e[0] < 60]
 
 
-def key_has_room(idx, est=700) -> bool:
+def key_has_room(idx, est=700, model=None) -> bool:
+    st = ms(model)
     now = time.time()
-    _clean_key_usage(idx, now)
-    entries = _key_usage[idx]
+    _clean_key_usage(idx, now, model)
+    entries = st.usage[idx]
     if len(entries) >= RPM_SAFE_LIMIT:
         return False
     if sum(e[1] for e in entries) + est > TPM_SAFE_LIMIT:
         return False
-    if daily_tokens[idx] + est > DAILY_TOKEN_LIMIT:
+    if st.tok[idx] + est > DAILY_TOKEN_LIMIT:
         return False
-    if daily_requests[idx] + 1 > DAILY_REQUEST_LIMIT:
+    if st.req[idx] + 1 > DAILY_REQUEST_LIMIT:
         return False
     return True
 
@@ -143,62 +166,68 @@ def reset_daily_if_new_day():
     global last_reset_day
     today = time.strftime("%Y%m%d")
     if today != last_reset_day:
-        for i in range(len(clients)):
-            daily_requests[i] = 0
-            daily_tokens[i] = 0
-            _key_429_counts[i] = 0
-            if _key_cooldowns.get(i, 0) - time.time() > 3600:
-                _key_cooldowns.pop(i, None)
+        for st in _models.values():
+            for i in range(len(clients)):
+                st.req[i] = 0
+                st.tok[i] = 0
+                st.c429[i] = 0
+                if st.cooldowns.get(i, 0) - time.time() > 3600:
+                    st.cooldowns.pop(i, None)
+        _tag_stats.clear()
+        _reject_count.clear()
         last_reset_day = today
         logger.info(f"🔄 Naya din shuru hua, {len(clients)} keys reset")
 
 
-def pre_record_key_usage(idx, est):
+def pre_record_key_usage(idx, est, model=None):
     reset_daily_if_new_day()
+    st = ms(model)
     entry = [time.time(), est]
-    _key_usage[idx].append(entry)
-    daily_requests[idx] += 1
-    daily_tokens[idx] += est
+    st.usage[idx].append(entry)
+    st.req[idx] += 1
+    st.tok[idx] += est
     return entry
 
 
-def settle_key_usage(idx, entry, actual):
+def settle_key_usage(idx, entry, actual, model=None):
     # entry in-place update hota hai, isliye list prune hone par bhi galat entry nahi chhooti
-    daily_tokens[idx] += actual - entry[1]
+    ms(model).tok[idx] += actual - entry[1]
     entry[1] = actual
 
 
-def set_key_cooldown(idx, seconds=60):
-    _key_cooldowns[idx] = time.time() + seconds
+def set_key_cooldown(idx, seconds=60, model=None):
+    ms(model).cooldowns[idx] = time.time() + seconds
 
 
-def handle_429_error(idx, err):
+def handle_429_error(idx, err, model=None):
+    st = ms(model)
     msg = str(err).lower()
     retry_after = None
     try:
         retry_after = float(err.response.headers.get("retry-after"))
     except Exception:
         pass
-    _key_429_counts[idx] += 1
+    st.c429[idx] += 1
     is_daily = (any(k in msg for k in ("per day", "tpd", "rpd", "daily", "exhausted"))
-                or daily_tokens[idx] >= DAILY_TOKEN_LIMIT or daily_requests[idx] >= DAILY_REQUEST_LIMIT)
+                or st.tok[idx] >= DAILY_TOKEN_LIMIT or st.req[idx] >= DAILY_REQUEST_LIMIT)
     if is_daily:
         now = time.time()
         secs = int(retry_after + 5) if retry_after else int((now // 86400 + 1) * 86400 - now)
-        set_key_cooldown(idx, seconds=secs)
-        logger.warning(f"🔴 Key {idx+1} DAILY LIMIT, {secs}s cooldown")
+        set_key_cooldown(idx, secs, model)
+        logger.warning(f"🔴 Key {idx+1} DAILY LIMIT ({model or CHAT_MODEL}), {secs}s cooldown")
     else:
         secs = min(int(retry_after + 1), 120) if retry_after else 30
-        set_key_cooldown(idx, seconds=secs)
+        set_key_cooldown(idx, secs, model)
         logger.warning(f"🚫 Key {idx+1} 429 burst, {secs}s cooldown")
 
 
-def pick_best_key(now, est=700, exclude=()):
+def pick_best_key(now, est=700, exclude=(), model=None):
+    st = ms(model)
     best_idx, best_score = None, None
     for i in range(len(clients)):
-        if i in exclude or _key_cooldowns.get(i, 0) > now or not key_has_room(i, est):
+        if i in exclude or st.cooldowns.get(i, 0) > now or not key_has_room(i, est, model):
             continue
-        score = len(_key_usage[i]) * 1000 + daily_tokens[i]
+        score = len(st.usage[i]) * 1000 + st.tok[i]
         if best_score is None or score < best_score:
             best_idx, best_score = i, score
     return best_idx
@@ -220,11 +249,11 @@ async def call_groq(messages, *, model, temperature=0.8, max_tokens=400, timeout
     req_bytes = len(json.dumps(messages, ensure_ascii=False).encode("utf-8")) + 700
     tried = set()
     for _ in range(min(max_attempts, len(clients))):
-        idx = pick_best_key(time.time(), est, tried)
+        idx = pick_best_key(time.time(), est, tried, model)
         if idx is None:
             break
         tried.add(idx)
-        entry = pre_record_key_usage(idx, est)
+        entry = pre_record_key_usage(idx, est, model)
         add_bw("groq", req_bytes)
         t0 = time.time()
         try:
@@ -240,8 +269,11 @@ async def call_groq(messages, *, model, temperature=0.8, max_tokens=400, timeout
                 resp = await clients[idx].chat.completions.create(**kwargs)
             usage = getattr(resp, "usage", None)
             actual = getattr(usage, "total_tokens", None) or est
-            settle_key_usage(idx, entry, actual)
-            _key_429_counts[idx] = 0
+            settle_key_usage(idx, entry, actual, model)
+            ms(model).c429[idx] = 0
+            ts = _tag_stats.setdefault(tag, [0, 0])
+            ts[0] += 1
+            ts[1] += actual
             text = (resp.choices[0].message.content or "").strip()
             if text:
                 logger.info(f"🔑 Key {idx+1}/{len(clients)} ✓ [{tag}] {model.split('/')[-1]} | {actual} tok | {time.time() - t0:.1f}s")
@@ -250,14 +282,16 @@ async def call_groq(messages, *, model, temperature=0.8, max_tokens=400, timeout
         except Exception as e:
             s = str(e).lower()
             if "429" in s or "rate_limit" in s:
-                handle_429_error(idx, e)
+                settle_key_usage(idx, entry, 0, model)  # 429 pe tokens use hi nahi hue, refund
+                handle_429_error(idx, e, model)
             elif "timeout" in s or "timed out" in s:
-                set_key_cooldown(idx, 20)
+                set_key_cooldown(idx, 20, model)
                 logger.warning(f"⏰ Key {idx+1} timeout")
             elif "400" in s or "parse" in s:
                 logger.warning(f"⚠️ Key {idx+1} 400/parse error: {str(e)[:120]}")
             else:
-                set_key_cooldown(idx, 15)
+                settle_key_usage(idx, entry, 0, model)
+                set_key_cooldown(idx, 15, model)
                 logger.error(f"❌ Key {idx+1} error: {e}")
     logger.warning("⏳ Koi key available nahi / sab fail.")
     return None
@@ -1191,10 +1225,14 @@ async def get_ai_reply(user_message: str, user_id: int, user_name: str, history:
               + build_behavior_hints(user_message, history, gap_seconds, extra_hint))
     messages = [{"role": "system", "content": system}]
     if history:
-        messages.extend(history)
+        messages.extend({"role": m["role"], "content": m["content"][:300]} for m in history)
     messages.append({"role": "user", "content": user_message})
 
-    reasoning = os.getenv("CHAT_REASONING", "medium")
+    reasoning = os.getenv("CHAT_REASONING", "medium")  # "medium" / "low" / "auto" (sawal pe medium, casual pe low)
+    if reasoning == "auto":
+        looks_q = bool(re.search(r"\?\s*$", user_message) or len(user_message.split()) > 25 or re.match(
+            r"(?i)^(kya|kaise|kyun|kyu|kab|kaun|kitna|kahan|how|what|why|when|who|explain|bata)\b", user_message.strip()))
+        reasoning = "medium" if looks_q else "low"
     max_tok = 1400 if reasoning == "medium" else 600
     last_reply, last_reason = None, None
     for attempt in range(2):
@@ -1207,6 +1245,7 @@ async def get_ai_reply(user_message: str, user_id: int, user_name: str, history:
         if not reason:
             return reply
         last_reply, last_reason = reply, reason
+        _reject_count[reason] = _reject_count.get(reason, 0) + 1
         logger.info(f"♻️ Reply reject ({reason}) | {reply[:70]!r}")
         fixes = {"repeat": "Pichle replies jaisi baatein dobara mat karo, alag angle lo (reaction ya topic change).",
                  "tu_form": "Tu/tum/tera bilkul nahi, sirf izzat wala 'aap' (aap kaise hain, aap kya kar rahe hain).",
@@ -1319,7 +1358,7 @@ def update_history(user_id: int, user_message: str | None, bot_reply: str, teleg
     user_msg_counter[user_id] = count
     _last_activity[user_id] = time.time()
     _spawn(adb(save_conversation_history_to_db, user_id, list(history)))
-    if count % 6 == 0:
+    if count % SUMMARY_EVERY == 0:
         _spawn(generate_summary(user_id, list(history), telegram_name))
         _last_summarized_count[user_id] = count
 
@@ -1597,23 +1636,26 @@ async def stats_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         now = time.time()
         reset_daily_if_new_day()
         n = len(clients)
-        sum_req, sum_tok = sum(daily_requests), sum(daily_tokens)
-        max_req, max_tok = n * 1000, n * 200000
-        cooling = sum(1 for i in range(n) if _key_cooldowns.get(i, 0) > now)
-        text = (f"📊 Bot Usage\n\n🕐 {now_ist_str()}\n🔑 Keys: {n}\n"
-                f"📆 Requests: {sum_req}/{max_req} ({sum_req / max_req * 100:.1f}%)\n"
-                f"📆 Tokens: {sum_tok}/{max_tok} ({sum_tok / max_tok * 100:.1f}%)\n"
-                f"⚡ Active: {n - cooling} | ❄️ Cooldown: {cooling}\n"
+        lines = []
+        for model, st in _models.items():
+            r, t = sum(st.req), sum(st.tok)
+            cool = sum(1 for i in range(n) if st.cooldowns.get(i, 0) > now)
+            lines.append(f"• {model.split('/')[-1]}: {r} req | {t / 1e6:.2f}M tok ({t / (n * DAILY_TOKEN_LIMIT) * 100:.0f}%) | ❄️{cool}")
+        tags = " | ".join(f"{k} {v[0]}r/{v[1] / 1e6:.2f}M" for k, v in sorted(_tag_stats.items(), key=lambda x: -x[1][1]))
+        rej = ", ".join(f"{k} {v}" for k, v in sorted(_reject_count.items(), key=lambda x: -x[1])) or "0"
+        text = (f"📊 Bot Usage\n\n🕐 {now_ist_str()}\n🔑 Keys: {n}\n📆 Aaj ka (model ke hisaab se):\n" + "\n".join(lines) +
+                f"\n🧩 Kaam ke hisaab se: {tags or '-'}\n♻️ Rejects: {rej}\n"
                 f"⏳ In-flight: {MAX_CONCURRENT_REQUESTS - _concurrency_semaphore._value}/{MAX_CONCURRENT_REQUESTS}\n"
                 f"👥 Chats in RAM: {len(conversation_memory)}")
         text += "\n\n" + await bw_text()
         if context.args and context.args[0].lower() == "live":
-            lines = []
+            st = ms(CHAT_MODEL)
+            rows = []
             for i in range(n):
                 _clean_key_usage(i, now)
-                cd = max(0, int(_key_cooldowns.get(i, 0) - now))
-                lines.append(f"K{i+1}: rpm {len(_key_usage[i])} | day {daily_requests[i]}r/{daily_tokens[i]}t" + (f" | ❄️{cd}s" if cd else ""))
-            text += "\n\n" + "\n".join(lines)
+                cd = max(0, int(st.cooldowns.get(i, 0) - now))
+                rows.append(f"K{i+1}: rpm {len(st.usage[i])} | day {st.req[i]}r/{st.tok[i]}t" + (f" | ❄️{cd}s" if cd else ""))
+            text += "\n\n" + "\n".join(rows)
         await update.message.reply_text(text[:4000])
     except Exception as e:
         logger.error(f"stats error: {e}")
@@ -1623,9 +1665,9 @@ async def resetkeys_command(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     if update.effective_user.id != OWNER_ID:
         await update.message.reply_text("❌ Sirf owner use kar sakta hai.")
         return
-    for i in range(len(clients)):
-        _key_429_counts[i] = 0
-    _key_cooldowns.clear()
+    for st in _models.values():
+        st.c429 = [0] * len(clients)
+        st.cooldowns.clear()
     await update.message.reply_text("✅ Sab keys reset ho gayi!")
 
 
@@ -2159,20 +2201,20 @@ async def transcribe_voice(context: ContextTypes.DEFAULT_TYPE, voice) -> str | N
         data = bytes(await f.download_as_bytearray())
         tried = set()
         for _ in range(min(3, len(clients))):
-            idx = pick_best_key(time.time(), 100, tried)
+            idx = pick_best_key(time.time(), 100, tried, WHISPER_MODEL)
             if idx is None:
                 break
             tried.add(idx)
-            entry = pre_record_key_usage(idx, 100)
+            entry = pre_record_key_usage(idx, 100, WHISPER_MODEL)
             add_bw("groq", len(data) + 700)
             try:
                 r = await clients[idx].audio.transcriptions.create(file=("voice.ogg", data), model=WHISPER_MODEL, timeout=25.0)
-                settle_key_usage(idx, entry, 30)
+                settle_key_usage(idx, entry, 30, WHISPER_MODEL)
                 text = (getattr(r, "text", None) or (r if isinstance(r, str) else "")).strip()
                 return text or None
             except Exception as e:
                 if "429" in str(e).lower():
-                    handle_429_error(idx, e)
+                    handle_429_error(idx, e, WHISPER_MODEL)
                 else:
                     logger.warning(f"whisper fail: {str(e)[:100]}")
     except Exception as e:
@@ -2281,6 +2323,19 @@ async def voice_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # ============================================================
 # MESSAGE HANDLING
 # ============================================================
+STALE_SECONDS = int(os.getenv("STALE_SECONDS", "300"))  # isse purane updates (downtime ka backlog) seedha drop
+_stale_dropped = 0
+
+
+def update_age_seconds(upd) -> float:
+    d = None
+    if upd.message:
+        d = upd.message.date
+    elif upd.chat_member:
+        d = upd.chat_member.date
+    return (time.time() - d.timestamp()) if d else 0.0
+
+
 def has_telegram_link(text: str) -> bool:
     if not text:
         return False
@@ -2363,13 +2418,12 @@ async def _handle_inner(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     if not (msg.text or is_sticker or is_voice or is_other_media):
         return
 
+    if msg.date and time.time() - msg.date.timestamp() > MAX_MESSAGE_AGE:
+        return  # purana message (downtime backlog): na DB, na API call
+
     is_group = chat.type in ("group", "supergroup")
     if is_group:
         _spawn(save_active_group_async(chat.id, chat.title or "Unknown Group"))
-
-    if msg.date and time.time() - msg.date.timestamp() > MAX_MESSAGE_AGE:
-        logger.info("Bahut purana message ignore kiya.")
-        return
 
     user_id = user.id
     if is_sticker and user_id == OWNER_ID and chat.type == "private":
@@ -2539,10 +2593,26 @@ def get_welcome_message(name: str) -> str:
     return random.choice(WELCOME_MESSAGES).format(name=name)
 
 
+_welcome_log = {}
+
+
+def _chat_welcome_budget(chat_id: int) -> bool:
+    """Ek group me 60 sec me max 4 welcome, warna Telegram flood control laga deta hai (raid/backlog me)."""
+    now = time.time()
+    log = [t for t in _welcome_log.get(chat_id, []) if now - t < 60]
+    ok = len(log) < 4
+    if ok:
+        log.append(now)
+    _welcome_log[chat_id] = log
+    return ok
+
+
 def _should_welcome(chat_id: int, user_id: int) -> bool:
     d = _welcomed_users.setdefault(chat_id, {})
     now = time.time()
     if now - d.get(user_id, 0) < 3600:  # pehle set tha: leave+rejoin karne pe kabhi dobara welcome nahi hota tha
+        return False
+    if not _chat_welcome_budget(chat_id):
         return False
     d[user_id] = now
     return True
@@ -2558,6 +2628,8 @@ async def new_member_welcome(update: Update, context: ContextTypes.DEFAULT_TYPE)
     try:
         if not update.message or not update.message.new_chat_members:
             return
+        if time.time() - update.message.date.timestamp() > 120:  # purani join event pe welcome nahi
+            return
         chat = update.effective_chat
         if not await is_bot_admin(context, chat.id):
             return
@@ -2565,7 +2637,10 @@ async def new_member_welcome(update: Update, context: ContextTypes.DEFAULT_TYPE)
             if u.is_bot or u.id == OWNER_ID or not _should_welcome(chat.id, u.id):
                 continue
             await asyncio.sleep(random.uniform(0.5, 1.5))
-            await update.message.reply_text(get_welcome_message(_welcome_name(u)), parse_mode="HTML")
+            # reply_text nahi: join wala service message delete ho chuka ho toh "Message to be replied not found" aata tha
+            await context.bot.send_message(chat_id=chat.id, text=get_welcome_message(_welcome_name(u)), parse_mode="HTML")
+    except RetryAfter as e:
+        logger.info(f"welcome skip, flood control {e.retry_after}s")
     except Exception as e:
         logger.warning(f"new_member_welcome error: {e}")
 
@@ -2576,6 +2651,8 @@ async def chat_member_welcome(update: Update, context: ContextTypes.DEFAULT_TYPE
         chat = update.effective_chat
         if not r or not chat or chat.type not in ("group", "supergroup"):
             return
+        if time.time() - r.date.timestamp() > 120:  # purani join event pe welcome nahi
+            return
         if r.old_chat_member.status in ("member", "administrator", "creator"):
             return
         if r.new_chat_member.status not in ("member", "administrator"):
@@ -2585,6 +2662,8 @@ async def chat_member_welcome(update: Update, context: ContextTypes.DEFAULT_TYPE
             return
         await asyncio.sleep(random.uniform(0.5, 1.5))
         await context.bot.send_message(chat_id=chat.id, text=get_welcome_message(_welcome_name(u)), parse_mode="HTML")
+    except RetryAfter as e:
+        logger.info(f"welcome skip, flood control {e.retry_after}s")
     except Exception as e:
         logger.warning(f"chat_member_welcome error: {e}")
 
@@ -2657,7 +2736,7 @@ async def idle_memory_flush_watcher():
                     continue
                 count = user_msg_counter.get(uid, 0)
                 history = conversation_memory.get(uid, [])
-                if count > _last_summarized_count.get(uid, 0) and len(history) >= 4:
+                if count - _last_summarized_count.get(uid, 0) >= 3 and len(history) >= 4:  # 1-2 naye message pe summary call waste thi
                     _spawn(generate_summary(uid, list(history)))
                     _last_summarized_count[uid] = count
                 if idle > FORGET_AFTER:  # RAM leak roko, DB me sab saved hai
@@ -2799,7 +2878,13 @@ async def main() -> None:
             async def tg_webhook(r: Request) -> PlainTextResponse:
                 if r.headers.get("x-telegram-bot-api-secret-token") != secret:
                     return PlainTextResponse("forbidden", status_code=403)
+                global _stale_dropped
                 upd = Update.de_json(await r.json(), application.bot)
+                if update_age_seconds(upd) > STALE_SECONDS:
+                    _stale_dropped += 1  # downtime ka purana backlog: bina kuch kiye 200 OK
+                    if _stale_dropped % 100 == 1:
+                        logger.info(f"🗑️ Purane updates drop ho rahe hain (ab tak {_stale_dropped})")
+                    return PlainTextResponse("OK")
                 _spawn(_process_update_safe(upd))
                 return PlainTextResponse("OK")
 
@@ -2807,8 +2892,17 @@ async def main() -> None:
                                     Route("/webhook", tg_webhook, methods=["POST"])])
             await application.initialize()
             await application.start()
-            await application.bot.set_webhook(url=f"{webhook_url}/webhook", allowed_updates=allowed,
-                                              secret_token=secret, max_connections=40)
+            for attempt in range(6):  # flood control / network error pe crash nahi, retry
+                try:
+                    await application.bot.set_webhook(url=f"{webhook_url}/webhook", allowed_updates=allowed,
+                                                      secret_token=secret, max_connections=10)
+                    break
+                except RetryAfter as e:
+                    logger.warning(f"set_webhook flood control, {e.retry_after}s ruk raha hoon")
+                    await asyncio.sleep(e.retry_after + 1)
+                except Exception as e:
+                    logger.error(f"set_webhook fail ({attempt + 1}/6): {e}")
+                    await asyncio.sleep(5)
             await post_start()
             tasks.append(asyncio.create_task(keepalive_watcher(webhook_url)))
             await uvicorn.Server(uvicorn.Config(app=app, host="0.0.0.0", port=port, log_level="warning")).serve()
