@@ -538,7 +538,7 @@ def reply_uses_overused_topic(reply, user_message, history) -> bool:
     return bool(said - set(re.findall(r"[a-z]+", user_text.lower())))  # user ne khud na bola ho toh hi reject
 
 
-def reject_reason(reply, user_message, history, allow_tu=False):
+def reject_reason(reply, user_message, history, allow_tu=False, allow_repeat=False):
     if not reply:
         return "empty"
     low = reply.lower()
@@ -551,7 +551,7 @@ def reject_reason(reply, user_message, history, allow_tu=False):
     if reply_uses_overused_topic(reply, user_message, history):
         return "overused"
     skip = _content_words(" ".join([user_message] + [m.get("content", "") for m in (history or [])[-6:] if m.get("role") == "user"]))
-    if reply_repeats_recent_topic(reply, history, skip=skip) or reply_reuses_stuck_word(reply, history, skip=skip):
+    if not allow_repeat and (reply_repeats_recent_topic(reply, history, skip=skip) or reply_reuses_stuck_word(reply, history, skip=skip)):
         return "repeat"
     return None
 
@@ -1058,9 +1058,10 @@ user: python me list reverse kaise karte -> list.reverse() se wahin ulta hota ha
 
 
 _EXPLICIT_TOKENS = {"sex", "sexy", "nude", "nudes", "boobs", "boob", "chut", "lund", "lauda", "chudai", "horny", "pussy",
-                    "dick", "cock", "porn", "xxx", "nangi", "nanga", "chodna", "chodu"}
+                    "dick", "cock", "porn", "xxx", "nangi", "nanga", "chodna", "chodu", "madarchod", "behenchod", "bhosdike", "bhosdi", "chutiya", "chutiye",
+                    "gandu", "gaandu", "harami", "haramkhor", "randi", "raand", "kamina", "kamine"}
 _EXPLICIT_PHRASES = ("send nudes", "nude pic", "sex karna", "sex karo", "fuck me", "have sex", "kapde utaro", "kapde utar",
-                     "raat bitao", "bed pe aa", "hot pic", "sexy pic", "ek raat")
+                     "raat bitao", "bed pe aa", "hot pic", "sexy pic", "ek raat", "maar dunga", "maar dalunga", "kaat dunga", "dekh lunga tujhe")
 _scold_log = {}  # user_id -> pichle 1 ghante ke timestamps
 SCOLD_REPLIES = [
     "Excuse me? Aap tameez se baat kijiye, main aisi ladki nahi hoon 😦",
@@ -1294,7 +1295,7 @@ async def get_ai_reply(user_message: str, user_id: int, user_name: str, history:
     if explicit:
         strikes = register_scold(user_id)
         extra_hint = (extra_hint + " " if extra_hint else "") + (
-            "User ne gandi/18+ baat ki hai. Ek real ladki ki tarah daanto: gussa/sharam, samjhao ki ye galat hai, tameez se baat karo. "
+            "User ne gandi/18+/gaali/dhamki wali baat ki hai. Ek real ladki ki tarah daanto: gussa/sharam, samjhao ki ye galat hai, tameez se baat karo. Sirf Roman script me likho (Devanagari nahi). "
             "Refusal ya AI wali line bilkul nahi. 2-3 line."
             + (" Ye user baar baar aisa kar raha hai, is baar zyada sakht bolo aur kaho ki ab aise baat karega toh main baat hi nahi karungi." if strikes >= 3 else ""))
     db_summary = await adb(get_user_summary, user_id)
@@ -1330,7 +1331,7 @@ async def get_ai_reply(user_message: str, user_id: int, user_name: str, history:
         if not text:
             return random.choice(SCOLD_REPLIES) if explicit else None
         reply = postprocess_reply(text, user_message, user_id)
-        reason = reject_reason(reply, user_message, history, allow_tu=explicit)
+        reason = reject_reason(reply, user_message, history, allow_tu=explicit, allow_repeat=explicit)
         if not reason:
             return reply
         last_reply, last_reason = reply, reason
