@@ -9,6 +9,8 @@ import html
 import hashlib
 import io
 import calendar
+import gc
+import httpx
 from collections import defaultdict
 from contextlib import contextmanager
 from datetime import datetime, timezone, timedelta
@@ -83,7 +85,14 @@ if not BOT_TOKEN or not GROQ_API_KEYS:
     raise ValueError("BOT_TOKEN aur kam se kam ek GROQ_API_KEY set karna zaroori hai!")
 
 logger.info(f"✅ Total {len(GROQ_API_KEYS)} Groq API keys loaded hui!")
-clients = [AsyncGroq(api_key=key, max_retries=0) for key in GROQ_API_KEYS]
+BOOT_TS = time.time()
+try:
+    # 79 alag AsyncClient = 79 SSL context + 79 connection pool (free 512MB RAM ke liye bhaari). Sab ek client share karein.
+    _shared_http = httpx.AsyncClient(timeout=30.0, limits=httpx.Limits(max_connections=200, max_keepalive_connections=40))
+    clients = [AsyncGroq(api_key=key, max_retries=0, http_client=_shared_http) for key in GROQ_API_KEYS]
+except Exception as _e:
+    logger.warning(f"shared http client nahi chala ({_e}), alag clients bana raha hoon")
+    clients = [AsyncGroq(api_key=key, max_retries=0) for key in GROQ_API_KEYS]
 
 IST = timezone(timedelta(hours=5, minutes=30))
 
@@ -106,6 +115,9 @@ RPM_SAFE_LIMIT = 28
 TPM_SAFE_LIMIT = 7500
 DAILY_REQUEST_LIMIT = 950
 DAILY_TOKEN_LIMIT = 190000
+MODEL_DAILY_LIMITS = {"llama-3.3-70b-versatile": 95000}  # Groq free: 70b ka TPD sirf 100K hai
+ECON_START = float(os.getenv("ECON_START", "0.75"))        # budget itna use ho jaaye toh economy mode
+FALLBACK_MODELS = [m.strip() for m in os.getenv("FALLBACK_MODELS", "openai/gpt-oss-20b,llama-3.3-70b-versatile").split(",") if m.strip()]
 MAX_CONCURRENT_REQUESTS = 30
 MIN_DISPATCH_GAP = 0.1
 DISPATCH_JITTER = 0.05
@@ -141,6 +153,21 @@ _global_request_lock = asyncio.Lock()
 _last_dispatch_time = 0.0
 
 
+def daily_limit(model=None) -> int:
+    return MODEL_DAILY_LIMITS.get(model or CHAT_MODEL, DAILY_TOKEN_LIMIT)
+
+
+def budget_used(model=None) -> float:
+    """0.0 se 1.0: aaj ka token budget (saari keys milake) kitna use ho gaya."""
+    return sum(ms(model).tok) / (len(clients) * daily_limit(model))
+
+
+def group_throttle() -> float:
+    """Budget kam bacha ho toh group ke bina-mention wale replies kam karo (DM hamesha chalta rahe)."""
+    f = budget_used()
+    return 1.0 if f < ECON_START else 0.5 if f < 0.9 else 0.2
+
+
 def _clean_key_usage(idx, now, model=None):
     st = ms(model)
     st.usage[idx] = [e for e in st.usage[idx] if now - e[0] < 60]
@@ -155,7 +182,7 @@ def key_has_room(idx, est=700, model=None) -> bool:
         return False
     if sum(e[1] for e in entries) + est > TPM_SAFE_LIMIT:
         return False
-    if st.tok[idx] + est > DAILY_TOKEN_LIMIT:
+    if st.tok[idx] + est > daily_limit(model):
         return False
     if st.req[idx] + 1 > DAILY_REQUEST_LIMIT:
         return False
@@ -209,7 +236,7 @@ def handle_429_error(idx, err, model=None):
         pass
     st.c429[idx] += 1
     is_daily = (any(k in msg for k in ("per day", "tpd", "rpd", "daily", "exhausted"))
-                or st.tok[idx] >= DAILY_TOKEN_LIMIT or st.req[idx] >= DAILY_REQUEST_LIMIT)
+                or st.tok[idx] >= daily_limit(model) or st.req[idx] >= DAILY_REQUEST_LIMIT)
     if is_daily:
         now = time.time()
         secs = int(retry_after + 5) if retry_after else int((now // 86400 + 1) * 86400 - now)
@@ -631,6 +658,8 @@ def init_db():
             "CREATE TABLE IF NOT EXISTS user_state (user_id BIGINT PRIMARY KEY, last_seen DOUBLE PRECISION, last_checkin DOUBLE PRECISION DEFAULT 0, blocked INTEGER DEFAULT 0)",
             "CREATE TABLE IF NOT EXISTS user_gender (user_id BIGINT PRIMARY KEY, gender TEXT, source TEXT)",
             "CREATE TABLE IF NOT EXISTS bw_month (month TEXT PRIMARY KEY, groq BIGINT DEFAULT 0, voice BIGINT DEFAULT 0, db BIGINT DEFAULT 0, tg BIGINT DEFAULT 0, other BIGINT DEFAULT 0)",
+            "CREATE TABLE IF NOT EXISTS bot_heartbeat (id INTEGER PRIMARY KEY, ts DOUBLE PRECISION, rss_mb DOUBLE PRECISION)",
+            "CREATE TABLE IF NOT EXISTS bot_events (id BIGSERIAL PRIMARY KEY, ts DOUBLE PRECISION, kind TEXT, info TEXT)",
             "CREATE TABLE IF NOT EXISTS user_stats (user_id BIGINT PRIMARY KEY, msgs INTEGER DEFAULT 0, streak INTEGER DEFAULT 0, best INTEGER DEFAULT 0, last_day TEXT)",
             "CREATE TABLE IF NOT EXISTS group_activity (chat_id BIGINT, user_id BIGINT, name TEXT, total INTEGER DEFAULT 0, today INTEGER DEFAULT 0, day TEXT, last_seen DOUBLE PRECISION, PRIMARY KEY (chat_id, user_id))",
         ]
@@ -873,6 +902,36 @@ def get_bw_month_db(month: str):
         return None
 
 
+def log_event_db(kind: str, info: str = ""):
+    try:
+        db_exec("INSERT INTO bot_events (ts, kind, info) VALUES (%s,%s,%s)", (time.time(), kind, info[:300]))
+        db_exec("DELETE FROM bot_events WHERE id < (SELECT COALESCE(MAX(id),0) - 200 FROM bot_events)")
+    except Exception as e:
+        logger.warning(f"log_event fail: {e}")
+
+
+def heartbeat_db(rss: float):
+    try:
+        t = time.time()
+        db_exec("INSERT INTO bot_heartbeat (id, ts, rss_mb) VALUES (1,%s,%s) ON CONFLICT (id) DO UPDATE SET ts=EXCLUDED.ts, rss_mb=EXCLUDED.rss_mb", (t, rss))
+    except Exception as e:
+        logger.warning(f"heartbeat fail: {e}")
+
+
+def get_heartbeat_db():
+    try:
+        return db_exec("SELECT ts, rss_mb FROM bot_heartbeat WHERE id=1", (), "one")
+    except Exception:
+        return None
+
+
+def get_events_db(n: int = 8) -> list:
+    try:
+        return db_exec("SELECT ts, kind, info FROM bot_events ORDER BY id DESC LIMIT %s", (n,), "all") or []
+    except Exception:
+        return []
+
+
 def get_checkin_candidates(limit=5) -> list:
     now = time.time()
     try:
@@ -939,7 +998,7 @@ def _apply_telegram_name_fallback(summary: str, telegram_name: str | None) -> st
 
 
 async def generate_summary(user_id: int, history: list, telegram_name: str | None = None):
-    if len(history) < 4 or not DATABASE_URL:
+    if len(history) < 4 or not DATABASE_URL or budget_used(SUMMARY_MODEL) > 0.7:
         return
     try:
         old_summary = await adb(get_user_summary, user_id)
@@ -1153,6 +1212,18 @@ def sneha_mood(user_id: int) -> str:
     return _MOODS[int(hashlib.md5(f"{user_id}{n.strftime('%Y%m%d')}{n.hour // 2}".encode()).hexdigest(), 16) % len(_MOODS)]
 
 
+async def chat_with_fallback(messages, *, temperature, max_tokens, top_p, reasoning):
+    """Pehle CHAT_MODEL; keys khatam ya fail ho toh doosre model (unka quota alag hai) taaki bot chup na ho."""
+    for i, model in enumerate([CHAT_MODEL] + [m for m in FALLBACK_MODELS if m != CHAT_MODEL]):
+        text = await call_groq(messages, model=model, temperature=temperature, max_tokens=max_tokens if i == 0 else min(max_tokens, 700),
+                               timeout=25.0, top_p=top_p, reasoning=reasoning if i == 0 else "low", tag="chat" if i == 0 else "chat-fb")
+        if text:
+            if i:
+                logger.info(f"↪️ Fallback model use hua: {model}")
+            return text
+    return None
+
+
 _last_ask = {}
 
 
@@ -1202,6 +1273,7 @@ def memory_ask_hint(user_id: int, summary: str, user_message: str, history, priv
 
 async def get_ai_reply(user_message: str, user_id: int, user_name: str, history: list | None = None,
                        gap_seconds=None, extra_hint: str = "", private: bool = True) -> str | None:
+    econ = budget_used(CHAT_MODEL) >= ECON_START  # budget kam bacha: chhoti history, low reasoning
     gender, just_stated = await resolve_gender(user_id, user_name, None, user_message)
     explicit = is_explicit(user_message)
     if explicit:
@@ -1225,7 +1297,7 @@ async def get_ai_reply(user_message: str, user_id: int, user_name: str, history:
               + build_behavior_hints(user_message, history, gap_seconds, extra_hint))
     messages = [{"role": "system", "content": system}]
     if history:
-        messages.extend({"role": m["role"], "content": m["content"][:300]} for m in history)
+        messages.extend({"role": m["role"], "content": m["content"][:300]} for m in (history[-8:] if econ else history))
     messages.append({"role": "user", "content": user_message})
 
     reasoning = os.getenv("CHAT_REASONING", "medium")  # "medium" / "low" / "auto" (sawal pe medium, casual pe low)
@@ -1233,11 +1305,13 @@ async def get_ai_reply(user_message: str, user_id: int, user_name: str, history:
         looks_q = bool(re.search(r"\?\s*$", user_message) or len(user_message.split()) > 25 or re.match(
             r"(?i)^(kya|kaise|kyun|kyu|kab|kaun|kitna|kahan|how|what|why|when|who|explain|bata)\b", user_message.strip()))
         reasoning = "medium" if looks_q else "low"
+    if econ:
+        reasoning = "low"
     max_tok = 1400 if reasoning == "medium" else 600
     last_reply, last_reason = None, None
     for attempt in range(2):
-        text = await call_groq(messages, model=CHAT_MODEL, temperature=0.95 if attempt == 0 else 1.05,
-                               max_tokens=max_tok, timeout=25.0, top_p=0.95, reasoning=reasoning, tag="chat")
+        text = await chat_with_fallback(messages, temperature=0.95 if attempt == 0 else 1.05,
+                                        max_tokens=max_tok, top_p=0.95, reasoning=reasoning)
         if not text:
             return random.choice(SCOLD_REPLIES) if explicit else None
         reply = postprocess_reply(text, user_message, user_id)
@@ -1640,11 +1714,12 @@ async def stats_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         for model, st in _models.items():
             r, t = sum(st.req), sum(st.tok)
             cool = sum(1 for i in range(n) if st.cooldowns.get(i, 0) > now)
-            lines.append(f"• {model.split('/')[-1]}: {r} req | {t / 1e6:.2f}M tok ({t / (n * DAILY_TOKEN_LIMIT) * 100:.0f}%) | ❄️{cool}")
+            lines.append(f"• {model.split('/')[-1]}: {r} req | {t / 1e6:.2f}M tok ({t / (n * daily_limit(model)) * 100:.0f}%) | ❄️{cool}")
         tags = " | ".join(f"{k} {v[0]}r/{v[1] / 1e6:.2f}M" for k, v in sorted(_tag_stats.items(), key=lambda x: -x[1][1]))
         rej = ", ".join(f"{k} {v}" for k, v in sorted(_reject_count.items(), key=lambda x: -x[1])) or "0"
         text = (f"📊 Bot Usage\n\n🕐 {now_ist_str()}\n🔑 Keys: {n}\n📆 Aaj ka (model ke hisaab se):\n" + "\n".join(lines) +
                 f"\n🧩 Kaam ke hisaab se: {tags or '-'}\n♻️ Rejects: {rej}\n"
+                f"🎛️ Mode: {'ECONOMY' if budget_used() >= ECON_START else 'normal'} ({budget_used() * 100:.0f}% budget use)\n"
                 f"⏳ In-flight: {MAX_CONCURRENT_REQUESTS - _concurrency_semaphore._value}/{MAX_CONCURRENT_REQUESTS}\n"
                 f"👥 Chats in RAM: {len(conversation_memory)}")
         text += "\n\n" + await bw_text()
@@ -2325,6 +2400,9 @@ async def voice_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # ============================================================
 STALE_SECONDS = int(os.getenv("STALE_SECONDS", "300"))  # isse purane updates (downtime ka backlog) seedha drop
 _stale_dropped = 0
+_last_update_ts = 0.0   # Telegram se aakhri update kab aaya (webhook band/atka hai ya nahi, pata chale)
+_updates_total = 0
+USE_POLLING = os.getenv("USE_POLLING", "0") == "1"  # 1 = Render pe bhi long-polling (webhook backoff ka jhanjhat nahi)
 
 
 def update_age_seconds(upd) -> float:
@@ -2363,6 +2441,9 @@ def analyze_mentions(update: Update, context, text: str):
 
 
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    global _last_update_ts, _updates_total
+    _last_update_ts = time.time()
+    _updates_total += 1
     try:
         await _handle_inner(update, context)
     except Exception as e:
@@ -2479,7 +2560,7 @@ async def _handle_inner(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
                         parse_mode="HTML")
             return
         if is_standalone:
-            if random.random() > GROUP_REPLY_CHANCE:
+            if random.random() > GROUP_REPLY_CHANCE * group_throttle():
                 return
         elif not addressed:
             return
@@ -2810,10 +2891,81 @@ BOT_COMMANDS = [
 ]
 
 
+def rss_mb() -> float:
+    try:
+        with open("/proc/self/statm") as f:
+            return int(f.read().split()[1]) * os.sysconf("SC_PAGE_SIZE") / 1048576
+    except Exception:
+        return 0.0
+
+
+def prune_caches():
+    """Din bhar badhne wali in-memory dicts ko saaf karo (free 512MB RAM me leak se bachne ke liye)."""
+    now = time.time()
+    for d in (_cmd_cooldown, _act_cooldown, _busy_notice_ts, _last_db_seen, _last_voice_ts, _last_ask):
+        for k in [k for k, v in d.items() if now - v > 86400]:
+            d.pop(k, None)
+    for uid, lock in list(_user_locks.items()):
+        if not lock.locked() and uid not in _last_activity:
+            _user_locks.pop(uid, None)
+    for k in [k for k, v in _scold_log.items() if not v or now - v[-1] > 3600]:
+        _scold_log.pop(k, None)
+    for chat_id, d in list(_welcomed_users.items()):
+        for k in [k for k, v in d.items() if now - v > 3600]:
+            d.pop(k, None)
+        if not d:
+            _welcomed_users.pop(chat_id, None)
+    for k in [k for k, v in _welcome_log.items() if not v or now - v[-1] > 60]:
+        _welcome_log.pop(k, None)
+    if len(_gender_cache) > 20000:
+        _gender_cache.clear()
+    gc.collect()
+
+
+async def heartbeat_watcher():
+    """Har minute DB me 'zinda hoon + RAM kitni' likhta hai. Restart ke baad pata chalta hai pichla process kyun mara."""
+    n = 0
+    while True:
+        await asyncio.sleep(60)
+        n += 1
+        try:
+            rss = rss_mb()
+            if DATABASE_URL:
+                await adb(heartbeat_db, rss)
+            if n % 10 == 0:
+                prune_caches()
+                since = (time.time() - _last_update_ts) / 60 if _last_update_ts else -1
+                logger.info(f"🧠 RAM {rss:.0f} MB | chats {len(conversation_memory)} | tasks {len(asyncio.all_tasks())} | aakhri update {since:.0f} min pehle")
+            if rss > 430 and DATABASE_URL and n % 5 == 0:
+                prune_caches()
+                await adb(log_event_db, "high_ram", f"{rss:.0f} MB (limit 512), caches saaf kiye")
+        except Exception as e:
+            logger.error(f"heartbeat_watcher error: {e}", exc_info=e)
+
+
+async def health_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if update.effective_user.id != OWNER_ID:
+        return
+    rows = await adb(get_events_db, 8) if DATABASE_URL else []
+    ev = "\n".join(f"{datetime.fromtimestamp(t, IST).strftime('%d %b %I:%M%p')} | {k} | {i}" for t, k, i in rows) or "abhi koi event nahi"
+    await update.message.reply_text(f"🩺 Health\nRAM: {rss_mb():.0f} MB / 512\nUptime: {(time.time() - BOOT_TS) / 60:.0f} min\n"
+                                    f"Tasks: {len(asyncio.all_tasks())} | Chats RAM: {len(conversation_memory)}\n"
+                                    f"Mode: {'polling' if USE_POLLING or not os.environ.get('RENDER_EXTERNAL_URL') else 'webhook'} | updates (boot se): {_updates_total} | "
+                                    f"aakhri update: {((time.time() - _last_update_ts) / 60 if _last_update_ts else -1):.0f} min pehle\n\nEvents (naye pehle):\n{ev}"[:4000])
+
+
 async def main() -> None:
     await adb(init_db)
+    if DATABASE_URL:
+        prev = await adb(get_heartbeat_db)
+        if prev:
+            gap = (time.time() - prev[0]) / 60
+            oom = " | ⚠️ pichla RAM bahut high tha, OOM jaisa" if prev[1] > 430 else ""
+            await adb(log_event_db, "boot", f"pichla process {gap:.1f} min pehle tak zinda tha, last RAM {prev[1]:.0f} MB{oom}")
+        else:
+            await adb(log_event_db, "boot", "pehli baar")
     tasks = [asyncio.create_task(daily_reset_watcher()), asyncio.create_task(idle_memory_flush_watcher()),
-             asyncio.create_task(stats_flush_watcher())]
+             asyncio.create_task(stats_flush_watcher()), asyncio.create_task(heartbeat_watcher())]
 
     application = (Application.builder().token(BOT_TOKEN)
                    .read_timeout(30).write_timeout(30).connect_timeout(30).pool_timeout(30)
@@ -2825,7 +2977,7 @@ async def main() -> None:
                      ("syncgroup", syncgroup_command), ("broadcast", broadcast_command),
                      ("broadcaststats", broadcast_stats_command), ("broadcastgc", broadcastgc_command),
                      ("roast", roast_command), ("shayari", shayari_command), ("joke", joke_command),
-                     ("truth", truth_command), ("dare", dare_command), ("ship", ship_command), ("voice", voice_command), ("bw", bw_command), ("gender", gender_command), ("kiss", kiss_command), ("slap", slap_command),
+                     ("truth", truth_command), ("dare", dare_command), ("ship", ship_command), ("voice", voice_command), ("bw", bw_command), ("health", health_command), ("gender", gender_command), ("kiss", kiss_command), ("slap", slap_command),
                      ("hug", hug_command), ("pat", pat_command), ("crush", crush_command),
                      ("profile", profile_command), ("level", profile_command), ("chatters", chatters_command), ("couple", couple_command),
                      ("wordseek", wordseek_help), ("new", wordseek_new), ("new4", wordseek_new4),
@@ -2855,7 +3007,7 @@ async def main() -> None:
             tasks.append(asyncio.create_task(proactive_checkin_watcher(application.bot)))
 
     try:
-        if webhook_url:
+        if webhook_url and not USE_POLLING:
             logger.info(f"WEBHOOK mode -> {webhook_url}/webhook")
             from starlette.applications import Starlette
             from starlette.responses import PlainTextResponse
@@ -2878,8 +3030,10 @@ async def main() -> None:
             async def tg_webhook(r: Request) -> PlainTextResponse:
                 if r.headers.get("x-telegram-bot-api-secret-token") != secret:
                     return PlainTextResponse("forbidden", status_code=403)
-                global _stale_dropped
+                global _stale_dropped, _last_update_ts, _updates_total
                 upd = Update.de_json(await r.json(), application.bot)
+                _last_update_ts = time.time()
+                _updates_total += 1
                 if update_age_seconds(upd) > STALE_SECONDS:
                     _stale_dropped += 1  # downtime ka purana backlog: bina kuch kiye 200 OK
                     if _stale_dropped % 100 == 1:
@@ -2892,10 +3046,19 @@ async def main() -> None:
                                     Route("/webhook", tg_webhook, methods=["POST"])])
             await application.initialize()
             await application.start()
+            # Downtime ke baad bada backlog ho toh startup pe hi saaf kar do (wo sab purane hain, 3 min se upar wale ignore hote hi hain)
+            drop = False
+            try:
+                pending = (await application.bot.get_webhook_info()).pending_update_count or 0
+                drop = pending > int(os.getenv("DROP_BACKLOG_OVER", "150"))
+                logger.info(f"📬 Pending updates: {pending}" + (" -> bada backlog, drop kar raha hoon" if drop else ""))
+            except Exception as e:
+                logger.warning(f"webhook info fail: {e}")
             for attempt in range(6):  # flood control / network error pe crash nahi, retry
                 try:
                     await application.bot.set_webhook(url=f"{webhook_url}/webhook", allowed_updates=allowed,
-                                                      secret_token=secret, max_connections=10)
+                                                      secret_token=secret, max_connections=20,
+                                                      drop_pending_updates=drop)
                     break
                 except RetryAfter as e:
                     logger.warning(f"set_webhook flood control, {e.retry_after}s ruk raha hoon")
@@ -2904,10 +3067,50 @@ async def main() -> None:
                     logger.error(f"set_webhook fail ({attempt + 1}/6): {e}")
                     await asyncio.sleep(5)
             await post_start()
+
+            async def webhook_watchdog():
+                """Telegram jab error ke baad webhook delivery rok deta hai (backoff) toh webhook dobara set karke chalu kar do."""
+                last_reset = 0.0
+                await asyncio.sleep(180)
+                expected = f"{webhook_url}/webhook"
+                while True:
+                    try:
+                        info = await application.bot.get_webhook_info()
+                        now = time.time()
+                        pending = info.pending_update_count or 0
+                        err_recent = bool(info.last_error_date) and now - info.last_error_date.timestamp() < 600 and pending > 0
+                        stalled = pending > 5 and now - _last_update_ts > 180
+                        if (info.url != expected or err_recent or stalled) and now - last_reset > 300:
+                            why = ("url alag/khali" if info.url != expected else
+                                   f"error: {str(info.last_error_message)[:80]}" if err_recent else f"{pending} pending par update nahi aa rahe")
+                            await application.bot.set_webhook(url=expected, allowed_updates=allowed, secret_token=secret, max_connections=20)
+                            last_reset = now
+                            logger.warning(f"🔁 Webhook dobara set kiya ({why})")
+                            await adb(log_event_db, "webhook_reset", why)
+                    except RetryAfter as e:
+                        await asyncio.sleep(e.retry_after + 1)
+                    except Exception as e:
+                        logger.warning(f"webhook_watchdog error: {str(e)[:100]}")
+                    await asyncio.sleep(180)
+
+            tasks.append(asyncio.create_task(webhook_watchdog()))
             tasks.append(asyncio.create_task(keepalive_watcher(webhook_url)))
             await uvicorn.Server(uvicorn.Config(app=app, host="0.0.0.0", port=port, log_level="warning")).serve()
         else:
             logger.info("POLLING mode")
+            if webhook_url:  # Render pe port bind + health ping chahiye, warna service "no open port" bolke fail ho jaati hai
+                from starlette.applications import Starlette
+                from starlette.responses import PlainTextResponse
+                from starlette.routing import Route
+                import uvicorn
+
+                async def health(r) -> PlainTextResponse:
+                    return PlainTextResponse("Bot is alive!")
+
+                srv = uvicorn.Server(uvicorn.Config(app=Starlette(routes=[Route("/", health, methods=["GET", "HEAD"])]),
+                                                    host="0.0.0.0", port=port, log_level="warning"))
+                tasks.append(asyncio.create_task(srv.serve()))
+                tasks.append(asyncio.create_task(keepalive_watcher(webhook_url)))
             await application.initialize()
             await application.bot.delete_webhook(drop_pending_updates=True)
             await application.start()
@@ -2915,6 +3118,10 @@ async def main() -> None:
             await post_start()
             await asyncio.Event().wait()
     finally:
+        try:
+            log_event_db("shutdown", f"graceful (Render ne stop/restart/deploy kiya), uptime {(time.time() - BOOT_TS) / 60:.0f} min, RAM {rss_mb():.0f} MB")
+        except Exception:
+            pass
         for t in tasks:
             t.cancel()
 
@@ -2928,4 +3135,8 @@ if __name__ == "__main__":
             break
         except Exception as e:
             logger.error(f"🔥 main() crashed, restarting in 5s: {e}", exc_info=e)
+            try:
+                log_event_db("crash", repr(e)[:250])
+            except Exception:
+                pass
             time.sleep(5)
