@@ -428,7 +428,10 @@ def remove_duplicated_reply_content(text: str) -> str:
     return " ".join(out)
 
 
-_STOPWORDS = {"aaj", "kaisa", "kaisi", "wala", "wali", "phir", "fir", "lekin", "par", "yahan", "wahan", "sirf", "bahut", "bohot",
+_STOPWORDS = {"aap", "aapka", "aapki", "aapke", "aapko", "aapse", "aapne", "hain", "kijiye", "kijiyega", "bataiye", "boliye",
+              "batayenge", "bolo", "batao", "hello", "hii", "hey", "naya", "nayi", "baar", "dekh", "dekhiye", "ji", "nhi",
+              "hoon", "hoga", "hogi", "karke", "karenge", "apne", "apna", "apni", "sunao", "suno", "sunke", "sunna",
+              "aaj", "kaisa", "kaisi", "wala", "wali", "phir", "fir", "lekin", "par", "yahan", "wahan", "sirf", "bahut", "bohot",
               "theek", "acha", "accha", "arre", "hmm", "haan", "chalo", "chal", "raha", "rahi", "rahe", "karo", "karte", "karna",
               "kiya", "hota", "hoti", "lagta", "lagti", "sach", "mujhe", "tumko", "humko", "hai", "ho", "hoon", "tha", "thi", "the", "aur", "ka", "ki", "ke", "ko", "se", "me", "mein", "toh", "to",
               "bhi", "kya", "kaise", "tum", "tumhe", "mera", "meri", "mere", "tumhara", "tumhari", "and", "for", "you",
@@ -439,11 +442,11 @@ def _content_words(t):
     return {w for w in re.findall(r"[a-zA-Z]+", t.lower()) if len(w) > 2 and w not in _STOPWORDS}
 
 
-def reply_repeats_recent_topic(reply, history, min_shared=4) -> bool:
+def reply_repeats_recent_topic(reply, history, min_shared=4, skip=frozenset()) -> bool:
     if not reply or not history:
         return False
     recent = [m.get("content", "") for m in history[-6:] if m.get("role") == "assistant"]
-    new = _content_words(reply)
+    new = _content_words(reply) - skip
     return len(new) >= min_shared and any(len(new & _content_words(o)) >= min_shared for o in recent)
 
 
@@ -508,17 +511,17 @@ def has_devanagari(t: str) -> bool:
     return sum(1 for ch in t if "\u0900" <= ch <= "\u097F") >= 3
 
 
-def reply_reuses_stuck_word(reply, history) -> bool:
+def reply_reuses_stuck_word(reply, history, skip=frozenset()) -> bool:
     """Pichle 3 replies me jo kaam ka word 2+ baar aaya, wo naye reply me phir aaye toh atka hua (coffee/plan jaisa)."""
     recent = [m.get("content", "") for m in (history or [])[-6:] if m.get("role") == "assistant"][-3:]
     if len(recent) < 2:
         return False
     counts = {}
     for r in recent:
-        for w in {w for w in _content_words(r) if len(w) >= 4}:
+        for w in {w for w in _content_words(r) if len(w) >= 5}:
             counts[w] = counts.get(w, 0) + 1
     stuck = {w for w, c in counts.items() if c >= 2}
-    return bool(stuck & _content_words(reply))
+    return bool((stuck - skip) & _content_words(reply))
 
 
 _TU_RE = re.compile(r"(?i)\b(?:tu|tum|tera|teri|tere|tujhe|tujhse|tumhara|tumhari|tumhare|tumhe|tumko|tumse|tumne|tumlog)\b"
@@ -547,7 +550,8 @@ def reject_reason(reply, user_message, history, allow_tu=False):
         return "tu_form"
     if reply_uses_overused_topic(reply, user_message, history):
         return "overused"
-    if reply_repeats_recent_topic(reply, history) or reply_reuses_stuck_word(reply, history):
+    skip = _content_words(" ".join([user_message] + [m.get("content", "") for m in (history or [])[-6:] if m.get("role") == "user"]))
+    if reply_repeats_recent_topic(reply, history, skip=skip) or reply_reuses_stuck_word(reply, history, skip=skip):
         return "repeat"
     return None
 
@@ -1212,6 +1216,17 @@ def sneha_mood(user_id: int) -> str:
     return _MOODS[int(hashlib.md5(f"{user_id}{n.strftime('%Y%m%d')}{n.hour // 2}".encode()).hexdigest(), 16) % len(_MOODS)]
 
 
+def _scrub_history(history):
+    out = []
+    for m in history or []:
+        if m.get("role") == "assistant":
+            c = m.get("content", "")
+            if set(re.findall(r"[a-z]+", c.lower())) & _OVERUSED or _TU_RE.search(c):
+                continue
+        out.append(m)
+    return out
+
+
 async def chat_with_fallback(messages, *, temperature, max_tokens, top_p, reasoning):
     """Pehle CHAT_MODEL; keys khatam ya fail ho toh doosre model (unka quota alag hai) taaki bot chup na ho."""
     for i, model in enumerate([CHAT_MODEL] + [m for m in FALLBACK_MODELS if m != CHAT_MODEL]):
@@ -1237,7 +1252,7 @@ def _memory_asks(summary: str, private: bool) -> list:
     if facts.lower() not in _EMPTY_VALUES:
         asks.append(f"unki is memory me se koi ek halka-phulka topic chunke uske baare me ('{facts[:120]}'), problem/personal wali baat nahi")
     else:
-        asks += ["wo kya karte hain (padhai ya kaam)", "unka koi shauk ya hobby"]
+        asks += ["wo kya karte hain (padhai ya kaam)", "unka koi shauk ya hobby (gaane/music/movie ke alawa kuch aur)"]
     if naam.lower() in _EMPTY_VALUES or "telegram name" in naam.lower():
         asks.append("unka naam ('waise aapka naam kya hai?')")
     return asks
@@ -1247,7 +1262,7 @@ def memory_ask_hint(user_id: int, summary: str, user_message: str, history, priv
     """Session start pe: pehle haal-chaal, phir memory se ek pyaara sawaal. Beech chat me kabhi kabhi."""
     if is_explicit(user_message):
         return ""
-    rules = " 'aap' se, interview jaisa nahi. Phone, address ya private cheezein kabhi nahi poochhna." + \
+    rules = " 'aap' se, interview jaisa nahi. Phone, address ya private cheezein kabhi nahi poochhna. Gaane, music, movie, plan, coffee ka naam kabhi mat lo (memory me ho tab bhi)." + \
             ("" if private else " Group me ho, isliye halka aur public-friendly.")
     if session_start:
         if "?" in user_message and len(user_message.split()) >= 4:  # seedha doubt hai, pehle uska jawab, sawaal nahi
@@ -1297,7 +1312,7 @@ async def get_ai_reply(user_message: str, user_id: int, user_name: str, history:
               + build_behavior_hints(user_message, history, gap_seconds, extra_hint))
     messages = [{"role": "system", "content": system}]
     if history:
-        messages.extend({"role": m["role"], "content": m["content"][:300]} for m in (history[-8:] if econ else history))
+        messages.extend({"role": m["role"], "content": m["content"][:300]} for m in ((lambda h: h[-8:] if econ else h)(_scrub_history(history))))
     messages.append({"role": "user", "content": user_message})
 
     reasoning = os.getenv("CHAT_REASONING", "medium")  # "medium" / "low" / "auto" (sawal pe medium, casual pe low)
@@ -1339,7 +1354,7 @@ async def get_ai_reply(user_message: str, user_id: int, user_name: str, history:
 user_warning_count = {}
 bio_checked_users = set()
 user_flood_data = {}
-FLOOD_WINDOW, FLOOD_THRESHOLD, FLOOD_COOLDOWN = 4, 12, 120
+FLOOD_WINDOW, FLOOD_THRESHOLD, FLOOD_COOLDOWN = 8, 8, 90
 LAST_CLEANUP = 0.0
 chat_admin_cache = {}
 admin_need_reply_cooldown = {}
@@ -1481,9 +1496,28 @@ def apply_premium_emoji_html(text: str) -> str:
     return text
 
 
+_chat_flood_until = {}  # chat_id -> epoch (Telegram ne is chat pe flood control lagaya)
+_chat_sends = {}        # chat_id -> pichle 60 sec ke bot replies ke timestamps
+
+
+def note_chat_send(chat_id):
+    now = time.time()
+    lst = [t for t in _chat_sends.get(chat_id, []) if now - t < 60]
+    lst.append(now)
+    _chat_sends[chat_id] = lst
+
+
+def chat_send_count(chat_id) -> int:
+    now = time.time()
+    return sum(1 for t in _chat_sends.get(chat_id, []) if now - t < 60)
+
+
 async def safe_reply_text(update: Update, text: str, use_premium_emojis: bool = True, **kwargs):
     original = text
     add_bw("tg", len(text.encode("utf-8", "ignore")) + 800)
+    cid = update.effective_chat.id if update.effective_chat else None
+    if cid is not None:
+        note_chat_send(cid)
     try:
         if use_premium_emojis:
             if kwargs.get("parse_mode") == "HTML":
@@ -1493,6 +1527,12 @@ async def safe_reply_text(update: Update, text: str, use_premium_emojis: bool = 
                 if ents:
                     kwargs["entities"] = ents
         return await update.message.reply_text(text, **kwargs)
+    except RetryAfter as e:
+        # flood control pe plain fallback bhejna bekaar (wahi error) aur aur bigaadta hai; is chat ko thodi der pause
+        if cid is not None:
+            _chat_flood_until[cid] = time.time() + e.retry_after + 1
+        logger.warning(f"⛔ Chat {cid} flood control {e.retry_after}s, is chat pe replies pause")
+        return None
     except Exception as e:
         logger.warning(f"reply_text fail ({str(e)[:80]}), plain fallback")
         # pehle yahan HTML parse error pe wahi HTML dobara bhejta tha, reply gum ho jaata tha ("<3" jaisi cheezon pe)
@@ -2501,6 +2541,8 @@ async def _handle_inner(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
     if msg.date and time.time() - msg.date.timestamp() > MAX_MESSAGE_AGE:
         return  # purana message (downtime backlog): na DB, na API call
+    if chat.type != "private" and time.time() < _chat_flood_until.get(chat.id, 0):
+        return  # Telegram ne is group pe flood control lagaya hai: AI call (tokens) bhi mat jalao
 
     is_group = chat.type in ("group", "supergroup")
     if is_group:
@@ -2562,7 +2604,11 @@ async def _handle_inner(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         if is_standalone:
             if random.random() > GROUP_REPLY_CHANCE * group_throttle():
                 return
+            if chat_send_count(chat.id) >= 10:  # Telegram: group me ~20 msg/min hi; bina mention wale replies yahin rok do
+                return
         elif not addressed:
+            return
+        elif chat_send_count(chat.id) >= 16:
             return
 
     # ----- Sticker -----
