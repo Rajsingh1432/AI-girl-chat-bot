@@ -135,6 +135,8 @@ class _ModelState:
 
 
 _models = {}
+_dead_keys = {}  # key idx -> epoch jab tak use mat karo (Groq ne organization restrict kar diya)
+_last_fail = {"msg": "", "ts": 0.0}  # aakhri Groq failure ki wajah (logs aur /stats me dikhegi)
 _tag_stats = {}      # tag -> [requests, tokens] (aaj ke)
 _reject_count = {}   # reason -> count (aaj ke)
 
@@ -252,7 +254,7 @@ def pick_best_key(now, est=700, exclude=(), model=None):
     st = ms(model)
     best_idx, best_score = None, None
     for i in range(len(clients)):
-        if i in exclude or st.cooldowns.get(i, 0) > now or not key_has_room(i, est, model):
+        if i in exclude or _dead_keys.get(i, 0) > now or st.cooldowns.get(i, 0) > now or not key_has_room(i, est, model):
             continue
         score = len(st.usage[i]) * 1000 + st.tok[i]
         if best_score is None or score < best_score:
@@ -307,6 +309,8 @@ async def call_groq(messages, *, model, temperature=0.8, max_tokens=400, timeout
                 return text
             logger.warning(f"⚠️ Key {idx+1} [{tag}] khali reply (finish={getattr(resp.choices[0], 'finish_reason', '?')}), agli key try")
         except Exception as e:
+            _last_fail["msg"] = f"Key {idx+1} {model.split('/')[-1]} [{getattr(e, 'status_code', '?')}]: {str(e)[:150]}"
+            _last_fail["ts"] = time.time()
             s = str(e).lower()
             if "429" in s or "rate_limit" in s:
                 settle_key_usage(idx, entry, 0, model)  # 429 pe tokens use hi nahi hue, refund
@@ -314,13 +318,23 @@ async def call_groq(messages, *, model, temperature=0.8, max_tokens=400, timeout
             elif "timeout" in s or "timed out" in s:
                 set_key_cooldown(idx, 20, model)
                 logger.warning(f"⏰ Key {idx+1} timeout")
+            elif "organization has been restricted" in s or "organization_restricted" in s:
+                settle_key_usage(idx, entry, 0, model)
+                if _dead_keys.get(idx, 0) < time.time():
+                    dead_now = sum(1 for v in _dead_keys.values() if v > time.time()) + 1
+                    logger.error(f"🚫 Key {idx+1}: Groq ne organization RESTRICT kar di, ye key 6 ghante ke liye hata di ({dead_now}/{len(clients)} dead)")
+                _dead_keys[idx] = time.time() + 6 * 3600
             elif "400" in s or "parse" in s:
                 logger.warning(f"⚠️ Key {idx+1} 400/parse error: {str(e)[:120]}")
             else:
                 settle_key_usage(idx, entry, 0, model)
                 set_key_cooldown(idx, 15, model)
                 logger.error(f"❌ Key {idx+1} error: {e}")
-    logger.warning("⏳ Koi key available nahi / sab fail.")
+    st_ = ms(model)
+    nowt = time.time()
+    cooling = sum(1 for i in range(len(clients)) if st_.cooldowns.get(i, 0) > nowt)
+    logger.warning(f"⏳ [{tag}] {model.split('/')[-1]}: koi key kaam nahi aayi | cooldown me {cooling}/{len(clients)} | "
+                   f"aakhri error: {_last_fail['msg'] or 'koi nahi (keys me jagah nahi / daily limit?)'}")
     return None
 
 
@@ -1228,6 +1242,38 @@ def _scrub_history(history):
     return out
 
 
+EXT_API_BASE = os.getenv("EXT_API_BASE", "").rstrip("/")   # jaise https://api.cerebras.ai/v1 (koi bhi OpenAI-compatible)
+EXT_API_KEY = os.getenv("EXT_API_KEY", "")
+EXT_API_MODEL = os.getenv("EXT_API_MODEL", "")
+_ext_http = None
+
+
+async def call_external(messages, *, temperature, max_tokens, top_p):
+    """Groq sab fail ho tab ka aakhri raasta: koi bhi OpenAI-compatible provider (env se). Set nahi toh None."""
+    global _ext_http
+    if not (EXT_API_BASE and EXT_API_KEY and EXT_API_MODEL):
+        return None
+    try:
+        if _ext_http is None:
+            _ext_http = httpx.AsyncClient(timeout=25.0)
+        body = {"model": EXT_API_MODEL, "messages": messages, "temperature": temperature, "max_tokens": max_tokens, "top_p": top_p}
+        add_bw("groq", len(json.dumps(body, ensure_ascii=False).encode("utf-8")) + 700)
+        t0 = time.time()
+        r = await _ext_http.post(f"{EXT_API_BASE}/chat/completions", headers={"Authorization": f"Bearer {EXT_API_KEY}"}, json=body)
+        if r.status_code != 200:
+            _last_fail["msg"] = f"EXT [{r.status_code}]: {r.text[:150]}"
+            logger.warning(f"🌐 External provider fail: {_last_fail['msg']}")
+            return None
+        text = (r.json()["choices"][0]["message"].get("content") or "").strip()
+        if text:
+            logger.info(f"🌐 External ✓ {EXT_API_MODEL} | {time.time() - t0:.1f}s")
+        return text or None
+    except Exception as e:
+        _last_fail["msg"] = f"EXT: {str(e)[:150]}"
+        logger.warning(f"🌐 External provider error: {str(e)[:150]}")
+        return None
+
+
 async def chat_with_fallback(messages, *, temperature, max_tokens, top_p, reasoning):
     """Pehle CHAT_MODEL; keys khatam ya fail ho toh doosre model (unka quota alag hai) taaki bot chup na ho."""
     for i, model in enumerate([CHAT_MODEL] + [m for m in FALLBACK_MODELS if m != CHAT_MODEL]):
@@ -1237,7 +1283,10 @@ async def chat_with_fallback(messages, *, temperature, max_tokens, top_p, reason
             if i:
                 logger.info(f"↪️ Fallback model use hua: {model}")
             return text
-    return None
+    text = await call_external(messages, temperature=temperature, max_tokens=max_tokens, top_p=top_p)
+    if text:
+        logger.info("↪️ External provider use hua")
+    return text
 
 
 _last_ask = {}
@@ -1329,6 +1378,7 @@ async def get_ai_reply(user_message: str, user_id: int, user_name: str, history:
         text = await chat_with_fallback(messages, temperature=0.95 if attempt == 0 else 1.05,
                                         max_tokens=max_tok, top_p=0.95, reasoning=reasoning)
         if not text:
+            logger.warning(f"⚠️ Reply None (user {user_id}): {_last_fail['msg'] or 'wajah pata nahi'}")
             return random.choice(SCOLD_REPLIES) if explicit else None
         reply = postprocess_reply(text, user_message, user_id)
         reason = reject_reason(reply, user_message, history, allow_tu=explicit, allow_repeat=explicit)
@@ -1372,8 +1422,8 @@ _cmd_cooldown = {}
 
 BUSY_REPLIES = [
     "ek second yaar, net thoda slow chal raha hai 😪",
-    "arey dimaag hang ho gaya mera, 1 minute ruko na 😴",
-    "abhi thodi busy hoon, thodi der me aati hoon 🙏",
+    "abhi thodi der me baat karti hoon, load zyada hai 🙏",
+    "arre thoda ruko na, abhi reply nahi ban pa raha 😪",
 ]
 
 
@@ -1760,6 +1810,8 @@ async def stats_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         rej = ", ".join(f"{k} {v}" for k, v in sorted(_reject_count.items(), key=lambda x: -x[1])) or "0"
         text = (f"📊 Bot Usage\n\n🕐 {now_ist_str()}\n🔑 Keys: {n}\n📆 Aaj ka (model ke hisaab se):\n" + "\n".join(lines) +
                 f"\n🧩 Kaam ke hisaab se: {tags or '-'}\n♻️ Rejects: {rej}\n"
+                f"🚫 Restricted keys: {sum(1 for v in _dead_keys.values() if v > now)}/{n}\n"
+                f"⚠️ Aakhri Groq fail: {_last_fail['msg'] or 'koi nahi'}\n"
                 f"🎛️ Mode: {'ECONOMY' if budget_used() >= ECON_START else 'normal'} ({budget_used() * 100:.0f}% budget use)\n"
                 f"⏳ In-flight: {MAX_CONCURRENT_REQUESTS - _concurrency_semaphore._value}/{MAX_CONCURRENT_REQUESTS}\n"
                 f"👥 Chats in RAM: {len(conversation_memory)}")
@@ -2665,7 +2717,7 @@ async def _handle_inner(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
                 get_ai_reply(clean_text, user_id, user.first_name or "dost", history, gap, extra_hint, chat.type == "private"),
                 existing_typing_task=typing_task)
             if not reply:
-                if chat.type == "private" and time.time() - _busy_notice_ts.get(user_id, 0) > 60:
+                if chat.type == "private" and time.time() - _busy_notice_ts.get(user_id, 0) > 180:
                     _busy_notice_ts[user_id] = time.time()
                     await safe_reply_text(update, random.choice(BUSY_REPLIES))
                 return
@@ -2990,6 +3042,46 @@ async def heartbeat_watcher():
             logger.error(f"heartbeat_watcher error: {e}", exc_info=e)
 
 
+async def _diag_one(idx: int, model: str) -> str:
+    kw = dict(model=model, messages=[{"role": "user", "content": "hi"}], max_completion_tokens=40, timeout=20.0)
+    if model.startswith("openai/gpt-oss"):
+        kw.update(reasoning_effort="low", include_reasoning=False)
+    try:
+        await clients[idx].chat.completions.create(**kw)
+        return f"✅ Key {idx+1} {model.split('/')[-1]}: OK"
+    except Exception as e:
+        return f"❌ Key {idx+1} {model.split('/')[-1]}: [{getattr(e, 'status_code', '?')}] {str(e)[:130]}"
+
+
+async def diag_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Owner: kuch keys aur models pe ek chhota test call, DB check, env check. Reply na aane ka kaaran turant dikhta hai."""
+    if update.effective_user.id != OWNER_ID:
+        return
+    n = len(clients)
+    lines = [f"🔧 Diag | keys {n} | DB {'set' if DATABASE_URL else 'NAHI SET'} | URL {os.environ.get('RENDER_EXTERNAL_URL') or 'NAHI'}"]
+    for i in sorted({0, n // 2, n - 1}):
+        lines.append(await _diag_one(i, CHAT_MODEL))
+    for m in FALLBACK_MODELS:
+        lines.append(await _diag_one(0, m))
+    if DATABASE_URL:
+        try:
+            await adb(get_user_summary, OWNER_ID)
+            lines.append("✅ DB: OK")
+        except Exception as e:
+            lines.append(f"❌ DB: {str(e)[:120]}")
+    lines.append(f"🚫 Restricted keys: {sum(1 for v in _dead_keys.values() if v > time.time())}/{n}")
+    lines.append(f"🌐 External provider: {EXT_API_MODEL if EXT_API_BASE and EXT_API_KEY and EXT_API_MODEL else 'set nahi'}")
+    lines.append(f"Aakhri fail: {_last_fail['msg'] or 'koi nahi'}")
+    await update.message.reply_text("\n".join(lines)[:4000])
+
+
+async def groq_boot_test():
+    """Start hote hi ek test call: logs me seedha dikhe ki Groq chal raha hai ya nahi."""
+    await asyncio.sleep(5)
+    t = await call_groq([{"role": "user", "content": "hi"}], model=CHAT_MODEL, max_tokens=60, timeout=20.0, tag="boot")
+    logger.info("✅ Boot test: Groq chal raha hai" if t else f"❌ Boot test FAIL: {_last_fail['msg'] or 'koi key kaam nahi aayi'}")
+
+
 async def health_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if update.effective_user.id != OWNER_ID:
         return
@@ -3012,7 +3104,8 @@ async def main() -> None:
         else:
             await adb(log_event_db, "boot", "pehli baar")
     tasks = [asyncio.create_task(daily_reset_watcher()), asyncio.create_task(idle_memory_flush_watcher()),
-             asyncio.create_task(stats_flush_watcher()), asyncio.create_task(heartbeat_watcher())]
+             asyncio.create_task(stats_flush_watcher()), asyncio.create_task(heartbeat_watcher()),
+             asyncio.create_task(groq_boot_test())]
 
     application = (Application.builder().token(BOT_TOKEN)
                    .read_timeout(30).write_timeout(30).connect_timeout(30).pool_timeout(30)
@@ -3024,7 +3117,7 @@ async def main() -> None:
                      ("syncgroup", syncgroup_command), ("broadcast", broadcast_command),
                      ("broadcaststats", broadcast_stats_command), ("broadcastgc", broadcastgc_command),
                      ("roast", roast_command), ("shayari", shayari_command), ("joke", joke_command),
-                     ("truth", truth_command), ("dare", dare_command), ("ship", ship_command), ("voice", voice_command), ("bw", bw_command), ("health", health_command), ("gender", gender_command), ("kiss", kiss_command), ("slap", slap_command),
+                     ("truth", truth_command), ("dare", dare_command), ("ship", ship_command), ("voice", voice_command), ("bw", bw_command), ("health", health_command), ("diag", diag_command), ("gender", gender_command), ("kiss", kiss_command), ("slap", slap_command),
                      ("hug", hug_command), ("pat", pat_command), ("crush", crush_command),
                      ("profile", profile_command), ("level", profile_command), ("chatters", chatters_command), ("couple", couple_command),
                      ("wordseek", wordseek_help), ("new", wordseek_new), ("new4", wordseek_new4),
