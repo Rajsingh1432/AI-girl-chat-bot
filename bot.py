@@ -3203,11 +3203,12 @@ async def _nv_test_model(mid: str) -> str:
 async def diag_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if OWNER_ID and update.effective_user.id != OWNER_ID:
         return
+    import httpx
+
     lines = [f"🔧 Diag | NVIDIA keys {len(NVIDIA_API_KEYS)} | catalog {len(_nv.get('catalog', []))}"]
     lines.append(f"Chat pool: {', '.join(_nv.get('chat', [])) or '-'}")
     lines.append(f"Small: {', '.join(_nv.get('small', [])) or '-'}")
 
-    # POST test: pool + prefs + known models
     candidates = []
     for m in (_nv.get("chat", []) + _nv.get("small", []) + _NV_DEFAULT_CHAT + _NV_DEFAULT_SMALL):
         if m and m not in candidates:
@@ -3215,6 +3216,7 @@ async def diag_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     extra = [
         "nvidia/nemotron-3.5-super-vl-120b-a12b",
         "meta/llama-3.3-70b-instruct",
+        "meta/llama-3.1-70b-instruct",
         "meta/llama-3.1-8b-instruct",
         "nvidia/llama-3.3-nemotron-super-49b-v1",
         "mistralai/mixtral-8x22b-instruct-v0.1",
@@ -3224,32 +3226,42 @@ async def diag_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         if m not in candidates:
             candidates.append(m)
 
+    base = os.getenv("NVIDIA_API_BASE", "https://integrate.api.nvidia.com/v1").rstrip("/")
+    key = NVIDIA_API_KEYS[0] if NVIDIA_API_KEYS else ""
     working = []
-    for m in candidates[:12]:
-        try:
-            r = await clients[0].chat.completions.create(
-                model=m,
-                messages=[{"role": "user", "content": "hi"}],
-                max_tokens=4,
-                temperature=0.1,
-                timeout=12.0,
-            )
-            txt = (r.choices[0].message.content or "").strip()
-            working.append(m)
-            lines.append(f"✅ {m} ({len(txt)} chars)")
-        except Exception as e:
-            st = getattr(e, "status_code", "?")
-            lines.append(f"❌ {m} [{st}]: {str(e)[:90]}")
+
+    async with httpx.AsyncClient(timeout=15.0) as hc:
+        for m in candidates[:12]:
+            try:
+                r = await hc.post(
+                    f"{base}/chat/completions",
+                    headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+                    json={
+                        "model": m,
+                        "messages": [{"role": "user", "content": "hi"}],
+                        "max_tokens": 4,
+                        "temperature": 0.1,
+                    },
+                )
+                if r.status_code == 200:
+                    j = r.json()
+                    txt = (j.get("choices", [{}])[0].get("message", {}).get("content") or "").strip()
+                    working.append(m)
+                    lines.append(f"✅ {m} (200, {len(txt)} chars)")
+                else:
+                    lines.append(f"❌ {m} [{r.status_code}]: {r.text[:90]}")
+            except Exception as e:
+                lines.append(f"❌ {m}: {str(e)[:90]}")
 
     lines.append(f"🗄️ DB: {'OK' if DATABASE_URL else 'NOT SET'}")
     ext_base = os.getenv("EXT_API_BASE", "").strip()
     ext_key = os.getenv("EXT_API_KEY", "").strip()
     ext_model = os.getenv("EXT_API_MODEL", "").strip()
     lines.append(f"🌐 External: {'set' if (ext_base and ext_key and ext_model) else 'set nahi'}")
-    lines.append(f"⚠️ Aakhri fail: {_last_fail['msg'] or 'koi nahi'}")
+    lines.append(f"⚠️ Aakhri fail: {_last_fail.get('msg') if isinstance(_last_fail, dict) else 'koi nahi'}")
 
     if working:
-        lines.append("\n💡 Inme se jo 200 de rahe hain unhe hi rakhna:")
+        lines.append("\n💡 Working models:")
         lines.append("CHAT_POOL: " + ", ".join(working[:3]))
 
     await update.message.reply_text("\n".join(lines)[:4000])
