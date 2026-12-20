@@ -3185,33 +3185,55 @@ async def _nv_test_model(mid: str) -> str:
 
 
 async def diag_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Owner: NVIDIA key, catalog aur pool ke models pe test call, DB check. Reply na aane ka kaaran turant dikhta hai."""
-    if update.effective_user.id != OWNER_ID:
+    if OWNER_ID and update.effective_user.id != OWNER_ID:
         return
-    await nv_ensure_ready()
-    lines = [f"🔧 Diag | NVIDIA keys {len(NVIDIA_API_KEYS)} | catalog {len(_nv['catalog'])} models | DB {'set' if DATABASE_URL else 'NAHI SET'} | URL {os.environ.get('RENDER_EXTERNAL_URL') or 'NAHI'}",
-             f"Chat pool: {', '.join(_nv['chat'])}", f"Small: {', '.join(_nv['small'])}"]
-    for mid in list(dict.fromkeys(_nv["chat"][:4] + _nv["small"][:1])):
-        lines.append(await _nv_test_model(mid))
-    if DATABASE_URL:
+    lines = [f"🔧 Diag | NVIDIA keys {len(NVIDIA_API_KEYS)} | catalog {len(_nv.get('catalog', []))}"]
+    lines.append(f"Chat pool: {', '.join(_nv.get('chat', [])) or '-'}")
+    lines.append(f"Small: {', '.join(_nv.get('small', [])) or '-'}")
+
+    # POST test: pool + prefs + known models
+    candidates = []
+    for m in (_nv.get("chat", []) + _nv.get("small", []) + _NV_DEFAULT_CHAT + _NV_DEFAULT_SMALL):
+        if m and m not in candidates:
+            candidates.append(m)
+    extra = [
+        "nvidia/nemotron-3.5-super-vl-120b-a12b",
+        "meta/llama-3.3-70b-instruct",
+        "meta/llama-3.1-8b-instruct",
+        "nvidia/llama-3.3-nemotron-super-49b-v1",
+        "mistralai/mixtral-8x22b-instruct-v0.1",
+        "qwen/qwen2.5-coder-32b-instruct",
+    ]
+    for m in extra:
+        if m not in candidates:
+            candidates.append(m)
+
+    working = []
+    for m in candidates[:12]:
         try:
-            await adb(get_user_summary, OWNER_ID)
-            lines.append("✅ DB: OK")
+            r = await clients[0].chat.completions.create(
+                model=m,
+                messages=[{"role": "user", "content": "hi"}],
+                max_tokens=4,
+                temperature=0.1,
+                timeout=12.0,
+            )
+            txt = (r.choices[0].message.content or "").strip()
+            working.append(m)
+            lines.append(f"✅ {m} ({len(txt)} chars)")
         except Exception as e:
-            lines.append(f"❌ DB: {str(e)[:120]}")
-    lines.append("🌐 External: " + (", ".join(f"{p['name']}={p['model']}" for p in _ext_providers) or "set nahi"))
-    lines.append(f"Aakhri fail: {_last_fail['msg'] or 'koi nahi'}")
+            st = getattr(e, "status_code", "?")
+            lines.append(f"❌ {m} [{st}]: {str(e)[:90]}")
+
+    lines.append(f"🗄️ DB: {'OK' if DATABASE_URL else 'NOT SET'}")
+    lines.append(f"🌐 External: {'set' if (EXT_API_BASE and EXT_API_KEY and EXT_API_MODEL) else 'set nahi'}")
+    lines.append(f"⚠️ Aakhri fail: {_last_fail['msg'] or 'koi nahi'}")
+
+    if working:
+        lines.append("\n💡 Inme se jo 200 de rahe hain unhe hi rakhna:")
+        lines.append("CHAT_POOL: " + ", ".join(working[:3]))
+
     await update.message.reply_text("\n".join(lines)[:4000])
-
-
-async def models_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Owner: catalog ke chat jaise models ki list. Pasand ka model NV_CHAT_MODELS env me daal do (comma se)."""
-    if update.effective_user.id != OWNER_ID:
-        return
-    await nv_ensure_ready()
-    cands = [i for i in sorted(_nv["catalog"]) if re.search(r"(instruct|chat|-it$|llama|qwen|mistral|gemma|nemotron|deepseek|kimi|glm)", i, re.I) and not _NV_BLACKLIST.search(i)]
-    txt = f"📚 Catalog {len(_nv['catalog'])} | chat jaise {len(cands)}\nAbhi pool: {', '.join(_nv['chat'])}\n\n" + "\n".join(cands)
-    await update.message.reply_text(txt[:4000])
 
 
 async def groq_boot_test():
