@@ -20,7 +20,6 @@ from psycopg2 import pool as pg_pool
 from telegram import InputFile, Update, InlineKeyboardButton, InlineKeyboardMarkup, MessageEntity, ReactionTypeEmoji, BotCommand
 from telegram.ext import Application, CommandHandler, MessageHandler, ChatMemberHandler, filters, ContextTypes, CallbackQueryHandler
 from telegram.error import RetryAfter, TimedOut, Forbidden
-from groq import AsyncGroq
 from dotenv import load_dotenv
 from sticker_replies import get_random_sticker_reply, save_sticker_if_owner
 from broadcast import broadcast_command, broadcast_stats_command, broadcastgc_command
@@ -54,9 +53,9 @@ BOT_TOKEN = os.getenv("BOT_TOKEN")
 OWNER_ID = int(os.getenv("OWNER_ID", "0"))
 DATABASE_URL = os.getenv("DATABASE_URL")
 
-CHAT_MODEL = os.getenv("CHAT_MODEL", "openai/gpt-oss-120b")
-SUMMARY_MODEL = os.getenv("SUMMARY_MODEL", "openai/gpt-oss-20b")
-WHISPER_MODEL = os.getenv("WHISPER_MODEL", "whisper-large-v3-turbo")
+# Ye sirf POOL ke naam hain (asli NVIDIA model ids catalog se / NV_CHAT_MODELS, NV_SMALL_MODEL env se aate hain)
+CHAT_MODEL = "nv-chat"
+SUMMARY_MODEL = "nv-small"
 
 # Group me bina mention ke (bot admin ho tab) kitne % messages ka reply de. 1.0 = sabka (purana behaviour)
 GROUP_REPLY_CHANCE = float(os.getenv("GROUP_REPLY_CHANCE", "1.0"))
@@ -71,28 +70,16 @@ VOICE_COOLDOWN = int(os.getenv("VOICE_COOLDOWN", "300"))  # ek user ko 5 min me 
 VOICE_NAME = os.getenv("VOICE_NAME", "hi-IN-SwaraNeural")
 MAX_MESSAGE_AGE = 180  # Render cold-start me message late pahunchta hai, isliye 15s bahut kam tha
 
-GROQ_API_KEYS = []
-all_keys_str = os.getenv("GROQ_API_KEYS", "")
-if all_keys_str:
-    GROQ_API_KEYS = [k.strip() for k in all_keys_str.split(",") if k.strip()]
-else:
-    for i in range(1, 101):
-        key = os.getenv(f"GROQ_API_KEY_{i}")
-        if key and key.strip():
-            GROQ_API_KEYS.append(key.strip())
+# NVIDIA API key(s): NVIDIA_API_KEY (ek) ya NVIDIA_API_KEYS (comma se). Ek hi account ki key rakhna behtar hai.
+NVIDIA_API_KEYS = [k.strip() for k in (os.getenv("NVIDIA_API_KEYS") or os.getenv("NVIDIA_API_KEY") or "").split(",") if k.strip()]
+NV_BASE = os.getenv("NV_API_BASE", "https://integrate.api.nvidia.com/v1").rstrip("/")
 
-if not BOT_TOKEN or not GROQ_API_KEYS:
-    raise ValueError("BOT_TOKEN aur kam se kam ek GROQ_API_KEY set karna zaroori hai!")
+if not BOT_TOKEN or not NVIDIA_API_KEYS:
+    raise ValueError("BOT_TOKEN aur NVIDIA_API_KEY (nvapi-...) set karna zaroori hai!")
 
-logger.info(f"✅ Total {len(GROQ_API_KEYS)} Groq API keys loaded hui!")
+logger.info(f"✅ NVIDIA API key(s) loaded: {len(NVIDIA_API_KEYS)} | base {NV_BASE}")
 BOOT_TS = time.time()
-try:
-    # 79 alag AsyncClient = 79 SSL context + 79 connection pool (free 512MB RAM ke liye bhaari). Sab ek client share karein.
-    _shared_http = httpx.AsyncClient(timeout=30.0, limits=httpx.Limits(max_connections=200, max_keepalive_connections=40))
-    clients = [AsyncGroq(api_key=key, max_retries=0, http_client=_shared_http) for key in GROQ_API_KEYS]
-except Exception as _e:
-    logger.warning(f"shared http client nahi chala ({_e}), alag clients bana raha hoon")
-    clients = [AsyncGroq(api_key=key, max_retries=0) for key in GROQ_API_KEYS]
+_shared_http = httpx.AsyncClient(timeout=30.0, limits=httpx.Limits(max_connections=100, max_keepalive_connections=30))
 
 IST = timezone(timedelta(hours=5, minutes=30))
 
@@ -109,157 +96,197 @@ def now_ist_str() -> str:
 
 
 # ============================================================
-# GROQ KEY MANAGER
+# NVIDIA NIM (build.nvidia.com) MODEL MANAGER
+# OpenAI-compatible API: https://integrate.api.nvidia.com/v1 ; free tier me limit PER MODEL hoti hai (~40 req/min),
+# isliye 3-4 chat models ko rotate karte hain taaki RPM jud jaye.
 # ============================================================
-RPM_SAFE_LIMIT = 28
-TPM_SAFE_LIMIT = 7500
-DAILY_REQUEST_LIMIT = 950
-DAILY_TOKEN_LIMIT = 190000
-MODEL_DAILY_LIMITS = {"llama-3.3-70b-versatile": 95000}  # Groq free: 70b ka TPD sirf 100K hai
-ECON_START = float(os.getenv("ECON_START", "0.75"))        # budget itna use ho jaaye toh economy mode
-FALLBACK_MODELS = [m.strip() for m in os.getenv("FALLBACK_MODELS", "openai/gpt-oss-20b,llama-3.3-70b-versatile").split(",") if m.strip()]
-MAX_CONCURRENT_REQUESTS = 30
-MIN_DISPATCH_GAP = 0.1
+ECON_START = float(os.getenv("ECON_START", "0.75"))             # NV_DAILY_REQUESTS ka itna hissa use ho jaaye toh economy mode
+MAX_CONCURRENT_REQUESTS = int(os.getenv("MAX_CONCURRENT_REQUESTS", "5"))  # NVIDIA free: ~5 saath-saath requests per key
+MIN_DISPATCH_GAP = 0.05
 DISPATCH_JITTER = 0.05
+NV_RPM = int(os.getenv("NV_RPM", "35"))                         # har model ki limit (~40/min) se thoda kam
+NV_POOL_SIZE = int(os.getenv("NV_POOL_SIZE", "4"))              # kitne chat models rotate karne hain
+NV_DAILY_REQUESTS = int(os.getenv("NV_DAILY_REQUESTS", "0"))    # 0 = cap nahi. Credits kam hon toh set karo (dashboard dekho)
+NV_MAX_WAIT = float(os.getenv("NV_MAX_WAIT", "4"))              # kisi model ka slot itni der me na mile toh skip
 
-# Groq ka quota MODEL ke hisaab se alag hota hai, isliye har model ka apna hisaab (pehle sab ek me mix tha,
-# 20b ke summary/gender tokens 120b ke daily limit me gin jaate the aur keys jaldi "full" dikhti thi).
-class _ModelState:
-    def __init__(self):
-        n = len(clients)
-        self.cooldowns = {}
-        self.usage = {i: [] for i in range(n)}  # har entry mutable [time, tokens]
-        self.req = [0] * n
-        self.tok = [0] * n
-        self.c429 = [0] * n
-
-
-_models = {}
-_dead_keys = {}  # key idx -> epoch jab tak use mat karo (Groq ne organization restrict kar diya)
-_last_fail = {"msg": "", "ts": 0.0}  # aakhri Groq failure ki wajah (logs aur /stats me dikhegi)
+_last_fail = {"msg": "", "ts": 0.0}   # aakhri LLM failure ki wajah (logs, /stats, /diag me dikhegi)
 _tag_stats = {}      # tag -> [requests, tokens] (aaj ke)
 _reject_count = {}   # reason -> count (aaj ke)
-
-
-def ms(model: str = None) -> _ModelState:
-    model = model or CHAT_MODEL
-    st = _models.get(model)
-    if st is None:
-        st = _models[model] = _ModelState()
-    return st
-
-
 last_reset_day = time.strftime("%Y%m%d")
 _concurrency_semaphore = asyncio.Semaphore(MAX_CONCURRENT_REQUESTS)
 _global_request_lock = asyncio.Lock()
 _last_dispatch_time = 0.0
 
+_nv = {"ready": False, "chat": [], "small": [], "catalog": []}
+_nv_state = {}          # (key_idx, model) -> {"next","cool","dead","req","tok","c429"}
+_nv_no_system = set()   # jin models ko system role pasand nahi (auto detect)
+_nv_auth_bad_until = 0.0
+_nv_req_today = 0
+_nv_discover_lock = asyncio.Lock()
+
+_NV_CHAT_PREF = [r"^meta/llama-3\.3-70b-instruct$", r"^meta/llama-3\.1-70b-instruct$", r"^mistralai/mistral-large",
+                 r"^qwen/qwen2\.5-72b-instruct$", r"^meta/llama-4-maverick", r"^google/gemma-3-27b-it$",
+                 r"^nvidia/llama-3\.3-nemotron-super-49b", r"^meta/llama-3\.1-405b-instruct$"]
+_NV_SMALL_PREF = [r"^meta/llama-3\.1-8b-instruct$", r"^meta/llama-3\.2-3b-instruct$", r"^google/gemma-3-4b-it$",
+                  r"^mistralai/mistral-7b-instruct", r"^google/gemma-2-9b-it$", r"^microsoft/phi-3"]
+_NV_BLACKLIST = re.compile(r"(embed|rerank|reward|guard|safety|parse|vila|clip|retriev|riva|fugatto|diffusion|flux|cosmos|whisper|asr|tts|-vl|vision|ocr|coder|math|translate|calibration)", re.I)
+_NV_DEFAULT_CHAT = ["meta/llama-3.3-70b-instruct", "meta/llama-3.1-70b-instruct"]
+_NV_DEFAULT_SMALL = ["meta/llama-3.1-8b-instruct"]
+
+
+def _ust(unit) -> dict:
+    st = _nv_state.get(unit)
+    if st is None:
+        st = _nv_state[unit] = {"next": 0.0, "cool": 0.0, "dead": 0.0, "req": 0, "tok": 0, "c429": 0}
+    return st
+
+
+def _nv_headers(k: int) -> dict:
+    return {"Authorization": f"Bearer {NVIDIA_API_KEYS[k % len(NVIDIA_API_KEYS)]}", "Accept": "application/json"}
+
+
+def _pick_by_pref(ids: list, prefs: list) -> list:
+    out = []
+    for pat in prefs:
+        for mid in sorted(ids, reverse=True):  # naye versions pehle
+            if re.search(pat, mid, re.I) and mid not in out:
+                out.append(mid)
+                break
+    return out
+
+
+def _normalize_messages(messages: list) -> list:
+    """Alag models alag roles-rules maante hain: pehla system rakho, baad ke system ko last user me jodo,
+    same role ke lagataar messages merge karo, aur conversation 'user' se shuru karo."""
+    sys_main = messages[0]["content"] if messages and messages[0]["role"] == "system" else None
+    late = [m["content"] for i, m in enumerate(messages) if m["role"] == "system" and i != 0]
+    convo = []
+    for m in messages:
+        if m["role"] == "system":
+            continue
+        if convo and convo[-1]["role"] == m["role"]:
+            convo[-1]["content"] += "\n" + m["content"]
+        else:
+            convo.append({"role": m["role"], "content": m["content"]})
+    while convo and convo[0]["role"] != "user":
+        convo.pop(0)
+    if late:
+        if convo and convo[-1]["role"] == "user":
+            convo[-1]["content"] += "\n" + "\n".join(late)
+        else:
+            convo.append({"role": "user", "content": "\n".join(late)})
+    return ([{"role": "system", "content": sys_main}] if sys_main else []) + convo
+
+
+def _merge_system(messages: list) -> list:
+    sys_txt = "\n".join(m["content"] for m in messages if m["role"] == "system")
+    rest = [dict(m) for m in messages if m["role"] != "system"]
+    if sys_txt:
+        if rest and rest[0]["role"] == "user":
+            rest[0]["content"] = sys_txt + "\n\n" + rest[0]["content"]
+        else:
+            rest.insert(0, {"role": "user", "content": sys_txt})
+    return rest
+
+
+async def nv_ensure_ready(force: bool = False):
+    """Catalog padhke (GET /models) best chat models ka pool banata hai. Env se NV_CHAT_MODELS / NV_SMALL_MODEL de sakte ho."""
+    if _nv["ready"] and not force:
+        return
+    async with _nv_discover_lock:
+        if _nv["ready"] and not force:
+            return
+        ids = []
+        try:
+            r = await _shared_http.get(f"{NV_BASE}/models", headers=_nv_headers(0), timeout=20.0)
+            if r.status_code == 200:
+                ids = [m["id"] for m in r.json().get("data", [])]
+            else:
+                _last_fail["msg"] = f"NV /models [{r.status_code}]: {r.text[:150]}"
+                logger.warning(f"📚 NVIDIA catalog nahi mila: {_last_fail['msg']}")
+        except Exception as e:
+            _last_fail["msg"] = f"NV /models: {str(e)[:150]}"
+            logger.warning(f"📚 NVIDIA catalog error: {str(e)[:150]}")
+        env_chat = [m.strip() for m in os.getenv("NV_CHAT_MODELS", "").split(",") if m.strip()]
+        chat = env_chat or _pick_by_pref(ids, _NV_CHAT_PREF)[:NV_POOL_SIZE]
+        if not chat and ids:  # preferred nahi mile: koi bhi instruct/chat model
+            chat = [i for i in sorted(ids, reverse=True) if re.search(r"(instruct|chat|-it$)", i, re.I) and not _NV_BLACKLIST.search(i)][:NV_POOL_SIZE]
+        chat = chat or list(_NV_DEFAULT_CHAT)
+        env_small = os.getenv("NV_SMALL_MODEL", "").strip()
+        small = [env_small] if env_small else (_pick_by_pref(ids, _NV_SMALL_PREF)[:1] or ([] if ids else list(_NV_DEFAULT_SMALL)))
+        small = small or chat[-1:]
+        _nv.update(chat=chat, small=small, catalog=ids, ready=True)
+        logger.info(f"📚 NVIDIA catalog: {len(ids)} models | chat pool: {', '.join(chat)} | small: {', '.join(small)}")
+
 
 def daily_limit(model=None) -> int:
-    return MODEL_DAILY_LIMITS.get(model or CHAT_MODEL, DAILY_TOKEN_LIMIT)
+    return NV_DAILY_REQUESTS
 
 
 def budget_used(model=None) -> float:
-    """0.0 se 1.0: aaj ka token budget (saari keys milake) kitna use ho gaya."""
-    return sum(ms(model).tok) / (len(clients) * daily_limit(model))
-
-
-def group_throttle() -> float:
-    """Budget kam bacha ho toh group ke bina-mention wale replies kam karo (DM hamesha chalta rahe)."""
-    f = budget_used()
-    return 1.0 if f < ECON_START else 0.5 if f < 0.9 else 0.2
-
-
-def _clean_key_usage(idx, now, model=None):
-    st = ms(model)
-    st.usage[idx] = [e for e in st.usage[idx] if now - e[0] < 60]
-
-
-def key_has_room(idx, est=700, model=None) -> bool:
-    st = ms(model)
-    now = time.time()
-    _clean_key_usage(idx, now, model)
-    entries = st.usage[idx]
-    if len(entries) >= RPM_SAFE_LIMIT:
-        return False
-    if sum(e[1] for e in entries) + est > TPM_SAFE_LIMIT:
-        return False
-    if st.tok[idx] + est > daily_limit(model):
-        return False
-    if st.req[idx] + 1 > DAILY_REQUEST_LIMIT:
-        return False
-    return True
+    """0.0 se 1.0: NV_DAILY_REQUESTS ka kitna hissa aaj use hua (cap set nahi toh hamesha 0)."""
+    return (_nv_req_today / NV_DAILY_REQUESTS) if NV_DAILY_REQUESTS > 0 else 0.0
 
 
 def reset_daily_if_new_day():
-    global last_reset_day
+    global last_reset_day, _nv_req_today
     today = time.strftime("%Y%m%d")
     if today != last_reset_day:
-        for st in _models.values():
-            for i in range(len(clients)):
-                st.req[i] = 0
-                st.tok[i] = 0
-                st.c429[i] = 0
-                if st.cooldowns.get(i, 0) - time.time() > 3600:
-                    st.cooldowns.pop(i, None)
+        _nv_req_today = 0
+        for st in _nv_state.values():
+            st["req"] = st["tok"] = st["c429"] = 0
         _tag_stats.clear()
         _reject_count.clear()
         last_reset_day = today
-        logger.info(f"🔄 Naya din shuru hua, {len(clients)} keys reset")
+        logger.info("🔄 Naya din shuru hua, counters reset")
 
 
-def pre_record_key_usage(idx, est, model=None):
-    reset_daily_if_new_day()
-    st = ms(model)
-    entry = [time.time(), est]
-    st.usage[idx].append(entry)
-    st.req[idx] += 1
-    st.tok[idx] += est
-    return entry
+USER_DAILY_CAP = int(os.getenv("USER_DAILY_CAP", "60"))  # ek user ke roz ke max AI replies (0 = band). Free quota bachane ke liye
+_user_day = {}  # uid -> [din, ginti, bata_diya]
 
 
-def settle_key_usage(idx, entry, actual, model=None):
-    # entry in-place update hota hai, isliye list prune hone par bhi galat entry nahi chhooti
-    ms(model).tok[idx] += actual - entry[1]
-    entry[1] = actual
+def user_cap_status(uid: int):
+    """(blocked, pehli_baar)"""
+    if USER_DAILY_CAP <= 0 or uid == OWNER_ID:
+        return False, False
+    day = datetime.now(IST).strftime("%Y%m%d")
+    rec = _user_day.get(uid)
+    if not rec or rec[0] != day:
+        rec = _user_day[uid] = [day, 0, False]
+    if rec[1] >= USER_DAILY_CAP:
+        first = not rec[2]
+        rec[2] = True
+        return True, first
+    return False, False
 
 
-def set_key_cooldown(idx, seconds=60, model=None):
-    ms(model).cooldowns[idx] = time.time() + seconds
+def user_cap_count(uid: int):
+    rec = _user_day.get(uid)
+    if rec:
+        rec[1] += 1
 
 
-def handle_429_error(idx, err, model=None):
-    st = ms(model)
-    msg = str(err).lower()
-    retry_after = None
-    try:
-        retry_after = float(err.response.headers.get("retry-after"))
-    except Exception:
-        pass
-    st.c429[idx] += 1
-    is_daily = (any(k in msg for k in ("per day", "tpd", "rpd", "daily", "exhausted"))
-                or st.tok[idx] >= daily_limit(model) or st.req[idx] >= DAILY_REQUEST_LIMIT)
-    if is_daily:
-        now = time.time()
-        secs = int(retry_after + 5) if retry_after else int((now // 86400 + 1) * 86400 - now)
-        set_key_cooldown(idx, secs, model)
-        logger.warning(f"🔴 Key {idx+1} DAILY LIMIT ({model or CHAT_MODEL}), {secs}s cooldown")
-    else:
-        secs = min(int(retry_after + 1), 120) if retry_after else 30
-        set_key_cooldown(idx, secs, model)
-        logger.warning(f"🚫 Key {idx+1} 429 burst, {secs}s cooldown")
+def groq_all_dead() -> bool:
+    """(naam purana) True = koi NVIDIA chat model chalne layak nahi (key galat ya sab models account pe available nahi)."""
+    now = time.time()
+    if now < _nv_auth_bad_until:
+        return True
+    if not _nv["ready"]:
+        return False
+    units = [(k, m) for k in range(len(NVIDIA_API_KEYS)) for m in _nv["chat"]]
+    return bool(units) and all(_ust(u)["dead"] > now for u in units)
 
 
-def pick_best_key(now, est=700, exclude=(), model=None):
-    st = ms(model)
-    best_idx, best_score = None, None
-    for i in range(len(clients)):
-        if i in exclude or _dead_keys.get(i, 0) > now or st.cooldowns.get(i, 0) > now or not key_has_room(i, est, model):
-            continue
-        score = len(st.usage[i]) * 1000 + st.tok[i]
-        if best_score is None or score < best_score:
-            best_idx, best_score = i, score
-    return best_idx
+def ext_configured() -> bool:
+    return bool(_ext_providers)
+
+
+def group_throttle() -> float:
+    """Budget kam bacha ho ya LLM down ho toh group ke bina-mention wale replies kam karo (DM hamesha chalta rahe)."""
+    if groq_all_dead():
+        return 0.1 if ext_configured() else 0.0
+    f = budget_used()
+    return 1.0 if f < ECON_START else 0.5 if f < 0.9 else 0.2
 
 
 async def throttle_dispatch():
@@ -271,71 +298,130 @@ async def throttle_dispatch():
         _last_dispatch_time = time.time()
 
 
-async def call_groq(messages, *, model, temperature=0.8, max_tokens=400, timeout=20.0,
-                    reasoning="low", top_p=None, max_attempts=4, tag="chat"):
-    """Ek hi jagah se saari Groq calls (chat, summary, fun commands). Text return karta hai ya None."""
-    est = sum(len(m["content"]) for m in messages) // 3 + 250
-    req_bytes = len(json.dumps(messages, ensure_ascii=False).encode("utf-8")) + 700
+async def nv_acquire(pool: str, tried: set):
+    """Pool me se wo (key, model) jiska slot sabse jaldi khulta hai; uske RPM spacing ke hisaab se thoda ruk ke wapas karta hai."""
+    await nv_ensure_ready()
+    now = time.time()
+    if now < _nv_auth_bad_until:
+        return None
+    if NV_DAILY_REQUESTS > 0 and _nv_req_today >= NV_DAILY_REQUESTS:
+        return None
+    best = None
+    for k in range(len(NVIDIA_API_KEYS)):
+        for m in _nv[pool]:
+            u = (k, m)
+            st = _ust(u)
+            if u in tried or st["dead"] > now or st["cool"] > now:
+                continue
+            wait = max(0.0, st["next"] - now)
+            if best is None or wait < best[0]:
+                best = (wait, u)
+    if best is None or best[0] > NV_MAX_WAIT:
+        return None
+    wait, u = best
+    st = _ust(u)
+    st["next"] = max(now, st["next"]) + 60.0 / max(NV_RPM, 1)
+    if wait > 0:
+        await asyncio.sleep(wait)
+    return u
+
+
+async def call_llm(messages, *, model=None, temperature=0.8, max_tokens=400, timeout=25.0,
+                   reasoning=None, top_p=None, max_attempts=5, tag="chat"):
+    """Saari LLM calls (chat, summary, fun, gender...) yahin se. model == SUMMARY_MODEL => chhota model pool, warna chat pool.
+    Text return karta hai ya None."""
+    global _nv_req_today, _nv_auth_bad_until
+    pool = "small" if model == SUMMARY_MODEL else "chat"
     tried = set()
-    for _ in range(min(max_attempts, len(clients))):
-        idx = pick_best_key(time.time(), est, tried, model)
-        if idx is None:
+    req_bytes = len(json.dumps(messages, ensure_ascii=False).encode("utf-8")) + 600
+    attempts = 0
+    while attempts < max_attempts:
+        attempts += 1
+        unit = None
+        for pl in ([pool] + (["chat"] if pool == "small" else [])):
+            unit = await nv_acquire(pl, tried)
+            if unit:
+                break
+        if unit is None:
             break
-        tried.add(idx)
-        entry = pre_record_key_usage(idx, est, model)
+        tried.add(unit)
+        k, mid = unit
+        st = _ust(unit)
+        msgs = _normalize_messages(messages)
+        if mid in _nv_no_system:
+            msgs = _merge_system(msgs)
+        body = {"model": mid, "messages": msgs, "temperature": temperature, "max_tokens": max_tokens}
+        if top_p:
+            body["top_p"] = top_p
+        reset_daily_if_new_day()
+        st["req"] += 1
+        _nv_req_today += 1
         add_bw("groq", req_bytes)
         t0 = time.time()
         try:
             async with _concurrency_semaphore:
                 await throttle_dispatch()
-                kwargs = dict(model=model, messages=messages, temperature=temperature,
-                              max_completion_tokens=max_tokens, timeout=timeout)
-                if top_p:
-                    kwargs["top_p"] = top_p
-                if model.startswith("openai/gpt-oss"):
-                    # reasoning tokens bhi max tokens me ginte hain, isliye low rakha (warna reply khali/kata aata tha)
-                    kwargs.update(reasoning_effort=reasoning, include_reasoning=False)
-                resp = await clients[idx].chat.completions.create(**kwargs)
-            usage = getattr(resp, "usage", None)
-            actual = getattr(usage, "total_tokens", None) or est
-            settle_key_usage(idx, entry, actual, model)
-            ms(model).c429[idx] = 0
+                r = await _shared_http.post(f"{NV_BASE}/chat/completions", headers=_nv_headers(k), json=body, timeout=timeout)
+        except Exception as e:
+            st["cool"] = time.time() + 15
+            _last_fail["msg"] = f"{mid.split('/')[-1]}: {type(e).__name__} {str(e)[:120]}"
+            _last_fail["ts"] = time.time()
+            logger.warning(f"⏰ NV {mid} network/timeout: {_last_fail['msg']}")
+            continue
+        code = r.status_code
+        if code == 200:
+            try:
+                data = r.json()
+                text = (data["choices"][0]["message"].get("content") or "").strip()
+                tokens = int((data.get("usage") or {}).get("total_tokens") or 0)
+            except Exception:
+                text, tokens = "", 0
+            st["tok"] += tokens
             ts = _tag_stats.setdefault(tag, [0, 0])
             ts[0] += 1
-            ts[1] += actual
-            text = (resp.choices[0].message.content or "").strip()
+            ts[1] += tokens
             if text:
-                logger.info(f"🔑 Key {idx+1}/{len(clients)} ✓ [{tag}] {model.split('/')[-1]} | {actual} tok | {time.time() - t0:.1f}s")
+                logger.info(f"🟢 NV [{tag}] {mid.split('/')[-1]} | {tokens} tok | {time.time() - t0:.1f}s")
                 return text
-            logger.warning(f"⚠️ Key {idx+1} [{tag}] khali reply (finish={getattr(resp.choices[0], 'finish_reason', '?')}), agli key try")
-        except Exception as e:
-            _last_fail["msg"] = f"Key {idx+1} {model.split('/')[-1]} [{getattr(e, 'status_code', '?')}]: {str(e)[:150]}"
-            _last_fail["ts"] = time.time()
-            s = str(e).lower()
-            if "429" in s or "rate_limit" in s:
-                settle_key_usage(idx, entry, 0, model)  # 429 pe tokens use hi nahi hue, refund
-                handle_429_error(idx, e, model)
-            elif "timeout" in s or "timed out" in s:
-                set_key_cooldown(idx, 20, model)
-                logger.warning(f"⏰ Key {idx+1} timeout")
-            elif "organization has been restricted" in s or "organization_restricted" in s:
-                settle_key_usage(idx, entry, 0, model)
-                if _dead_keys.get(idx, 0) < time.time():
-                    dead_now = sum(1 for v in _dead_keys.values() if v > time.time()) + 1
-                    logger.error(f"🚫 Key {idx+1}: Groq ne organization RESTRICT kar di, ye key 6 ghante ke liye hata di ({dead_now}/{len(clients)} dead)")
-                _dead_keys[idx] = time.time() + 6 * 3600
-            elif "400" in s or "parse" in s:
-                logger.warning(f"⚠️ Key {idx+1} 400/parse error: {str(e)[:120]}")
-            else:
-                settle_key_usage(idx, entry, 0, model)
-                set_key_cooldown(idx, 15, model)
-                logger.error(f"❌ Key {idx+1} error: {e}")
-    st_ = ms(model)
-    nowt = time.time()
-    cooling = sum(1 for i in range(len(clients)) if st_.cooldowns.get(i, 0) > nowt)
-    logger.warning(f"⏳ [{tag}] {model.split('/')[-1]}: koi key kaam nahi aayi | cooldown me {cooling}/{len(clients)} | "
-                   f"aakhri error: {_last_fail['msg'] or 'koi nahi (keys me jagah nahi / daily limit?)'}")
+            logger.warning(f"⚠️ NV [{tag}] {mid} ne khali reply diya, agla model")
+            st["cool"] = time.time() + 10
+            continue
+        body_txt = (r.text or "")[:200]
+        _last_fail["msg"] = f"{mid.split('/')[-1]} [{code}]: {body_txt}"
+        _last_fail["ts"] = time.time()
+        if code == 401:
+            _nv_auth_bad_until = time.time() + 300
+            logger.error(f"🚫 NVIDIA API key galat/expire (401): {body_txt}")
+            break
+        elif code == 429:
+            try:
+                wait = float(r.headers.get("retry-after", 20))
+            except Exception:
+                wait = 20.0
+            st["cool"] = time.time() + min(max(wait, 5.0), 120.0)
+            st["c429"] += 1
+            logger.warning(f"🚫 NV {mid} 429 (rate limit), {st['cool'] - time.time():.0f}s cooldown")
+        elif code in (403, 404):
+            if st["dead"] < time.time():
+                logger.error(f"🚫 NV {mid} [{code}] is account pe available nahi, 6 ghante ke liye hata diya: {body_txt[:100]}")
+            st["dead"] = time.time() + 6 * 3600
+        elif code == 400:
+            if "system" in body_txt.lower() and mid not in _nv_no_system:
+                _nv_no_system.add(mid)  # is model ko system role nahi chahiye: dobara try (system ko user me jod ke)
+                tried.discard(unit)
+                attempts -= 1  # ye koi asli failure nahi, dobara try free
+                logger.info(f"ℹ️ {mid}: system role nahi maanta, ab merge karke bhejunga")
+                continue
+            st["cool"] = time.time() + 30
+            logger.warning(f"⚠️ NV {mid} 400: {body_txt}")
+        else:
+            st["cool"] = time.time() + 15
+            logger.warning(f"⚠️ NV {mid} [{code}]: {body_txt}")
+    logger.warning(f"⏳ [{tag}] NVIDIA: koi model kaam nahi aaya | aakhri error: {_last_fail['msg'] or 'koi nahi (sab models cooldown me / RPM slot nahi mila)'}")
     return None
+
+
+call_groq = call_llm  # purane call-sites ke liye alias
 
 
 # ============================================================
@@ -1242,48 +1328,76 @@ def _scrub_history(history):
     return out
 
 
-EXT_API_BASE = os.getenv("EXT_API_BASE", "").rstrip("/")   # jaise https://api.cerebras.ai/v1 (koi bhi OpenAI-compatible)
-EXT_API_KEY = os.getenv("EXT_API_KEY", "")
-EXT_API_MODEL = os.getenv("EXT_API_MODEL", "")
+def _load_ext_providers() -> list:
+    """EXT_*, EXT2_*, EXT3_* env se OpenAI-compatible providers (har ek ke liye BASE, KEY, MODEL, optional RPM). Order = priority."""
+    out = []
+    for pre in ("EXT", "EXT2", "EXT3"):
+        base = os.getenv(f"{pre}_API_BASE", "").rstrip("/")
+        key, model = os.getenv(f"{pre}_API_KEY", ""), os.getenv(f"{pre}_API_MODEL", "")
+        if base and key and model:
+            out.append({"name": pre, "base": base, "key": key, "model": model,
+                        "rpm": int(os.getenv(f"{pre}_RPM", "25")), "next": 0.0, "cool": 0.0})
+    return out
+
+
+_ext_providers = _load_ext_providers()
 _ext_http = None
 
 
-async def call_external(messages, *, temperature, max_tokens, top_p):
-    """Groq sab fail ho tab ka aakhri raasta: koi bhi OpenAI-compatible provider (env se). Set nahi toh None."""
+async def _call_one_external(pv: dict, messages, temperature, max_tokens, top_p):
     global _ext_http
-    if not (EXT_API_BASE and EXT_API_KEY and EXT_API_MODEL):
+    now = time.time()
+    if now < pv["cool"]:
         return None
+    slot = max(now, pv["next"])
+    if slot - now > 8:  # line bahut lambi: itna intezaar nahi, agle provider/busy pe jao
+        return None
+    pv["next"] = slot + 60.0 / max(pv["rpm"], 1)
+    if slot > now:
+        await asyncio.sleep(slot - now)
     try:
         if _ext_http is None:
             _ext_http = httpx.AsyncClient(timeout=25.0)
-        body = {"model": EXT_API_MODEL, "messages": messages, "temperature": temperature, "max_tokens": max_tokens, "top_p": top_p}
+        body = {"model": pv["model"], "messages": messages, "temperature": temperature, "max_tokens": max_tokens, "top_p": top_p}
         add_bw("groq", len(json.dumps(body, ensure_ascii=False).encode("utf-8")) + 700)
         t0 = time.time()
-        r = await _ext_http.post(f"{EXT_API_BASE}/chat/completions", headers={"Authorization": f"Bearer {EXT_API_KEY}"}, json=body)
+        r = await _ext_http.post(f"{pv['base']}/chat/completions", headers={"Authorization": f"Bearer {pv['key']}"}, json=body)
+        if r.status_code == 429:
+            try:
+                wait = float(r.headers.get("retry-after", 30))
+            except Exception:
+                wait = 30.0
+            pv["cool"] = time.time() + min(max(wait, 5.0), 120.0)
         if r.status_code != 200:
-            _last_fail["msg"] = f"EXT [{r.status_code}]: {r.text[:150]}"
-            logger.warning(f"🌐 External provider fail: {_last_fail['msg']}")
+            _last_fail["msg"] = f"{pv['name']} [{r.status_code}]: {r.text[:150]}"
+            logger.warning(f"🌐 {pv['name']} fail: {_last_fail['msg']}")
             return None
         text = (r.json()["choices"][0]["message"].get("content") or "").strip()
         if text:
-            logger.info(f"🌐 External ✓ {EXT_API_MODEL} | {time.time() - t0:.1f}s")
+            logger.info(f"🌐 {pv['name']} ✓ {pv['model']} | {time.time() - t0:.1f}s")
         return text or None
     except Exception as e:
-        _last_fail["msg"] = f"EXT: {str(e)[:150]}"
-        logger.warning(f"🌐 External provider error: {str(e)[:150]}")
+        _last_fail["msg"] = f"{pv['name']}: {str(e)[:150]}"
+        logger.warning(f"🌐 {pv['name']} error: {str(e)[:150]}")
         return None
 
 
-async def chat_with_fallback(messages, *, temperature, max_tokens, top_p, reasoning):
-    """Pehle CHAT_MODEL; keys khatam ya fail ho toh doosre model (unka quota alag hai) taaki bot chup na ho."""
-    for i, model in enumerate([CHAT_MODEL] + [m for m in FALLBACK_MODELS if m != CHAT_MODEL]):
-        text = await call_groq(messages, model=model, temperature=temperature, max_tokens=max_tokens if i == 0 else min(max_tokens, 700),
-                               timeout=25.0, top_p=top_p, reasoning=reasoning if i == 0 else "low", tag="chat" if i == 0 else "chat-fb")
+async def call_external(messages, *, temperature, max_tokens, top_p):
+    """Groq sab fail ho tab: external providers ek ek karke (priority order)."""
+    for pv in _ext_providers:
+        text = await _call_one_external(pv, messages, temperature, max_tokens, top_p)
         if text:
-            if i:
-                logger.info(f"↪️ Fallback model use hua: {model}")
             return text
-    text = await call_external(messages, temperature=temperature, max_tokens=max_tokens, top_p=top_p)
+    return None
+
+
+async def chat_with_fallback(messages, *, temperature, max_tokens, top_p, reasoning):
+    """NVIDIA chat pool (rotation); sab fail ho toh external providers (EXT_*), warna None."""
+    text = await call_llm(messages, model=CHAT_MODEL, temperature=temperature, max_tokens=min(max_tokens, 500),
+                          timeout=30.0, top_p=top_p, tag="chat")
+    if text:
+        return text
+    text = await call_external(messages, temperature=temperature, max_tokens=min(max_tokens, 500), top_p=top_p)
     if text:
         logger.info("↪️ External provider use hua")
     return text
@@ -1336,9 +1450,31 @@ def memory_ask_hint(user_id: int, summary: str, user_message: str, history, priv
     return f"\n[Is baar jawab ke baad ek pyaara sawaal pooch sakti ho: {random.choice(asks)}.{rules}]"
 
 
+LEAN_GREETINGS = os.getenv("LEAN_GREETINGS", "0") == "1"  # 1 = hamesha; warna sirf budget kam hone par
+_GREET_RE = re.compile(r"(?i)^\s*(hi+|hello+|hey+|hlo+|hy+|namaste|namaskar|hola|yo)\W*$")
+_GM_RE = re.compile(r"(?i)^\s*(gm|good\s*morning|suprabhat)\W*$")
+_GN_RE = re.compile(r"(?i)^\s*(gn|good\s*night|shubh\s*ratri)\W*$")
+
+
+def canned_reply(msg: str):
+    """Sirf 'hi/hello/gm/gn' jaise messages ke liye bina AI ke jawab (token bachane ko)."""
+    if _GREET_RE.match(msg):
+        return random.choice(["arre hello ji, kaise hain aap 😊", "hello hello, aaj din kaisa chal raha hai? 🤗",
+                              "namaste ji, bataiye kya haal hain 😊", "arre aap, kaise hain? 🥰"])
+    if _GM_RE.match(msg):
+        return random.choice(["good morning ji, aaj ka din mast jaye 😊", "suprabhat ji, neend poori hui? 🤗"])
+    if _GN_RE.match(msg):
+        return random.choice(["good night ji, meethe sapne 😴", "shubh ratri, aaram se soiye 🥰"])
+    return None
+
+
 async def get_ai_reply(user_message: str, user_id: int, user_name: str, history: list | None = None,
                        gap_seconds=None, extra_hint: str = "", private: bool = True) -> str | None:
-    econ = budget_used(CHAT_MODEL) >= ECON_START  # budget kam bacha: chhoti history, low reasoning
+    econ = budget_used(CHAT_MODEL) >= ECON_START or groq_all_dead()  # budget kam bacha: chhoti history, low reasoning
+    if econ or LEAN_GREETINGS:
+        c = canned_reply(user_message)
+        if c:
+            return c
     gender, just_stated = await resolve_gender(user_id, user_name, None, user_message)
     explicit = is_explicit(user_message)
     if explicit:
@@ -1783,7 +1919,7 @@ async def bw_text() -> str:
     fmt = lambda b: f"{b / 1024 ** 2:.0f} MB" if b < 1024 ** 3 else f"{b / 1024 ** 3:.2f} GB"
     txt = (f"📡 Render Bandwidth (is mahine, andaza)\n• Ab tak: {fmt(total)} / {limit / 1024 ** 3:.0f} GB ({total / limit * 100:.1f}%)\n"
            f"• Isi raftaar se mahine ant tak: ~{fmt(proj)}\n"
-           f"• Groq {fmt(tot['groq'])} | Voice {fmt(tot['voice'])} | DB {fmt(tot['db'])} | Telegram {fmt(tot['tg'])} | Other {fmt(tot['other'])}")
+           f"• LLM {fmt(tot['groq'])} | Voice {fmt(tot['voice'])} | DB {fmt(tot['db'])} | Telegram {fmt(tot['tg'])} | Other {fmt(tot['other'])}")
     if proj > limit * 0.9:
         txt += "\n⚠️ Limit ke paas! GROUP_REPLY_CHANCE kam karo ya VOICE_COOLDOWN badhao."
     return txt
@@ -1800,43 +1936,38 @@ async def stats_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             return
         now = time.time()
         reset_daily_if_new_day()
-        n = len(clients)
+        cap = f"/{NV_DAILY_REQUESTS}" if NV_DAILY_REQUESTS else " (cap nahi)"
         lines = []
-        for model, st in _models.items():
-            r, t = sum(st.req), sum(st.tok)
-            cool = sum(1 for i in range(n) if st.cooldowns.get(i, 0) > now)
-            lines.append(f"• {model.split('/')[-1]}: {r} req | {t / 1e6:.2f}M tok ({t / (n * daily_limit(model)) * 100:.0f}%) | ❄️{cool}")
-        tags = " | ".join(f"{k} {v[0]}r/{v[1] / 1e6:.2f}M" for k, v in sorted(_tag_stats.items(), key=lambda x: -x[1][1]))
+        for (k, m), st in sorted(_nv_state.items(), key=lambda x: -x[1]["req"]):
+            state = "☠️ dead" if st["dead"] > now else f"❄️ {int(st['cool'] - now)}s" if st["cool"] > now else "✅"
+            lines.append(f"• {m.split('/')[-1]}: {st['req']} req | {st['tok'] / 1e3:.0f}K tok | 429:{st['c429']} | {state}")
+        tags = " | ".join(f"{k} {v[0]}r/{v[1] / 1e3:.0f}K" for k, v in sorted(_tag_stats.items(), key=lambda x: -x[1][1]))
         rej = ", ".join(f"{k} {v}" for k, v in sorted(_reject_count.items(), key=lambda x: -x[1])) or "0"
-        text = (f"📊 Bot Usage\n\n🕐 {now_ist_str()}\n🔑 Keys: {n}\n📆 Aaj ka (model ke hisaab se):\n" + "\n".join(lines) +
+        text = (f"📊 Bot Usage\n\n🕐 {now_ist_str()}\n🤖 NVIDIA keys {len(NVIDIA_API_KEYS)} | RPM/model {NV_RPM}\n"
+                f"📚 Chat pool: {', '.join(m.split('/')[-1] for m in _nv['chat']) or 'abhi load nahi'}\n"
+                f"📚 Small: {', '.join(m.split('/')[-1] for m in _nv['small']) or '-'}\n"
+                f"📆 Aaj requests: {_nv_req_today}{cap}\n" + "\n".join(lines) +
                 f"\n🧩 Kaam ke hisaab se: {tags or '-'}\n♻️ Rejects: {rej}\n"
-                f"🚫 Restricted keys: {sum(1 for v in _dead_keys.values() if v > now)}/{n}\n"
-                f"⚠️ Aakhri Groq fail: {_last_fail['msg'] or 'koi nahi'}\n"
-                f"🎛️ Mode: {'ECONOMY' if budget_used() >= ECON_START else 'normal'} ({budget_used() * 100:.0f}% budget use)\n"
+                f"⚠️ Aakhri LLM fail: {_last_fail['msg'] or 'koi nahi'}\n"
+                f"🎛️ Mode: {'ECONOMY' if (budget_used() >= ECON_START or groq_all_dead()) else 'normal'}\n"
                 f"⏳ In-flight: {MAX_CONCURRENT_REQUESTS - _concurrency_semaphore._value}/{MAX_CONCURRENT_REQUESTS}\n"
                 f"👥 Chats in RAM: {len(conversation_memory)}")
         text += "\n\n" + await bw_text()
-        if context.args and context.args[0].lower() == "live":
-            st = ms(CHAT_MODEL)
-            rows = []
-            for i in range(n):
-                _clean_key_usage(i, now)
-                cd = max(0, int(st.cooldowns.get(i, 0) - now))
-                rows.append(f"K{i+1}: rpm {len(st.usage[i])} | day {st.req[i]}r/{st.tok[i]}t" + (f" | ❄️{cd}s" if cd else ""))
-            text += "\n\n" + "\n".join(rows)
         await update.message.reply_text(text[:4000])
     except Exception as e:
         logger.error(f"stats error: {e}")
 
 
 async def resetkeys_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    global _nv_auth_bad_until
     if update.effective_user.id != OWNER_ID:
         await update.message.reply_text("❌ Sirf owner use kar sakta hai.")
         return
-    for st in _models.values():
-        st.c429 = [0] * len(clients)
-        st.cooldowns.clear()
-    await update.message.reply_text("✅ Sab keys reset ho gayi!")
+    for st in _nv_state.values():
+        st["cool"] = st["dead"] = 0.0
+    _nv_auth_bad_until = 0.0
+    await nv_ensure_ready(force=True)
+    await update.message.reply_text(f"✅ Reset ho gaya. Chat pool: {', '.join(_nv['chat'])}")
 
 
 async def memory_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -2362,31 +2493,7 @@ async def couple_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # VOICE (Groq Whisper)
 # ============================================================
 async def transcribe_voice(context: ContextTypes.DEFAULT_TYPE, voice) -> str | None:
-    try:
-        if voice.duration and voice.duration > 60:
-            return None
-        f = await context.bot.get_file(voice.file_id)
-        data = bytes(await f.download_as_bytearray())
-        tried = set()
-        for _ in range(min(3, len(clients))):
-            idx = pick_best_key(time.time(), 100, tried, WHISPER_MODEL)
-            if idx is None:
-                break
-            tried.add(idx)
-            entry = pre_record_key_usage(idx, 100, WHISPER_MODEL)
-            add_bw("groq", len(data) + 700)
-            try:
-                r = await clients[idx].audio.transcriptions.create(file=("voice.ogg", data), model=WHISPER_MODEL, timeout=25.0)
-                settle_key_usage(idx, entry, 30, WHISPER_MODEL)
-                text = (getattr(r, "text", None) or (r if isinstance(r, str) else "")).strip()
-                return text or None
-            except Exception as e:
-                if "429" in str(e).lower():
-                    handle_429_error(idx, e, WHISPER_MODEL)
-                else:
-                    logger.warning(f"whisper fail: {str(e)[:100]}")
-    except Exception as e:
-        logger.warning(f"transcribe_voice fail: {e}")
+    """Voice -> text abhi available nahi (NVIDIA ASR OpenAI-style API nahi hai). None = 'type karke bhejo' wala reply jaayega."""
     return None
 
 
@@ -2709,6 +2816,11 @@ async def _handle_inner(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         clean_text = re.sub(r"@\w+\s*", "", text).strip() or "Hi"
 
         async with _user_locks[user_id]:
+            blocked, first = user_cap_status(user_id)
+            if blocked:
+                if first and chat.type == "private":
+                    await safe_reply_text(update, "aaj ki baatein yahin tak, thodi thak gayi hoon 😴 kal phir milte hain, tab tak aaram kijiye 🙏")
+                return
             gap = await touch_user(user_id, chat.type == "private")
             history = await get_history_async(user_id)
             await send_sneha_reaction(update)
@@ -2722,6 +2834,7 @@ async def _handle_inner(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
                     await safe_reply_text(update, random.choice(BUSY_REPLIES))
                 return
             update_history(user_id, clean_text, reply, telegram_name=user.first_name, chat_id=chat.id)
+            user_cap_count(user_id)
             if not await try_voice_reply(update, context, clean_text, reply, is_voice, chat.type == "private"):
                 await send_reply_bubbles(update, context, reply)
             try:
@@ -3014,6 +3127,9 @@ def prune_caches():
             d.pop(k, None)
         if not d:
             _welcomed_users.pop(chat_id, None)
+    today_ = datetime.now(IST).strftime("%Y%m%d")
+    for k in [k for k, v in _user_day.items() if v[0] != today_]:
+        _user_day.pop(k, None)
     for k in [k for k, v in _welcome_log.items() if not v or now - v[-1] > 60]:
         _welcome_log.pop(k, None)
     if len(_gender_cache) > 20000:
@@ -3042,44 +3158,55 @@ async def heartbeat_watcher():
             logger.error(f"heartbeat_watcher error: {e}", exc_info=e)
 
 
-async def _diag_one(idx: int, model: str) -> str:
-    kw = dict(model=model, messages=[{"role": "user", "content": "hi"}], max_completion_tokens=40, timeout=20.0)
-    if model.startswith("openai/gpt-oss"):
-        kw.update(reasoning_effort="low", include_reasoning=False)
+async def _nv_test_model(mid: str) -> str:
+    t0 = time.time()
     try:
-        await clients[idx].chat.completions.create(**kw)
-        return f"✅ Key {idx+1} {model.split('/')[-1]}: OK"
+        r = await _shared_http.post(f"{NV_BASE}/chat/completions", headers=_nv_headers(0), timeout=25.0,
+                                    json={"model": mid, "messages": [{"role": "user", "content": "hi"}], "max_tokens": 20})
+        if r.status_code == 200:
+            return f"✅ {mid.split('/')[-1]}: OK ({time.time() - t0:.1f}s)"
+        return f"❌ {mid.split('/')[-1]}: [{r.status_code}] {r.text[:110]}"
     except Exception as e:
-        return f"❌ Key {idx+1} {model.split('/')[-1]}: [{getattr(e, 'status_code', '?')}] {str(e)[:130]}"
+        return f"❌ {mid.split('/')[-1]}: {type(e).__name__} {str(e)[:100]}"
 
 
 async def diag_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Owner: kuch keys aur models pe ek chhota test call, DB check, env check. Reply na aane ka kaaran turant dikhta hai."""
+    """Owner: NVIDIA key, catalog aur pool ke models pe test call, DB check. Reply na aane ka kaaran turant dikhta hai."""
     if update.effective_user.id != OWNER_ID:
         return
-    n = len(clients)
-    lines = [f"🔧 Diag | keys {n} | DB {'set' if DATABASE_URL else 'NAHI SET'} | URL {os.environ.get('RENDER_EXTERNAL_URL') or 'NAHI'}"]
-    for i in sorted({0, n // 2, n - 1}):
-        lines.append(await _diag_one(i, CHAT_MODEL))
-    for m in FALLBACK_MODELS:
-        lines.append(await _diag_one(0, m))
+    await nv_ensure_ready()
+    lines = [f"🔧 Diag | NVIDIA keys {len(NVIDIA_API_KEYS)} | catalog {len(_nv['catalog'])} models | DB {'set' if DATABASE_URL else 'NAHI SET'} | URL {os.environ.get('RENDER_EXTERNAL_URL') or 'NAHI'}",
+             f"Chat pool: {', '.join(_nv['chat'])}", f"Small: {', '.join(_nv['small'])}"]
+    for mid in list(dict.fromkeys(_nv["chat"][:4] + _nv["small"][:1])):
+        lines.append(await _nv_test_model(mid))
     if DATABASE_URL:
         try:
             await adb(get_user_summary, OWNER_ID)
             lines.append("✅ DB: OK")
         except Exception as e:
             lines.append(f"❌ DB: {str(e)[:120]}")
-    lines.append(f"🚫 Restricted keys: {sum(1 for v in _dead_keys.values() if v > time.time())}/{n}")
-    lines.append(f"🌐 External provider: {EXT_API_MODEL if EXT_API_BASE and EXT_API_KEY and EXT_API_MODEL else 'set nahi'}")
+    lines.append("🌐 External: " + (", ".join(f"{p['name']}={p['model']}" for p in _ext_providers) or "set nahi"))
     lines.append(f"Aakhri fail: {_last_fail['msg'] or 'koi nahi'}")
     await update.message.reply_text("\n".join(lines)[:4000])
 
 
+async def models_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Owner: catalog ke chat jaise models ki list. Pasand ka model NV_CHAT_MODELS env me daal do (comma se)."""
+    if update.effective_user.id != OWNER_ID:
+        return
+    await nv_ensure_ready()
+    cands = [i for i in sorted(_nv["catalog"]) if re.search(r"(instruct|chat|-it$|llama|qwen|mistral|gemma|nemotron|deepseek|kimi|glm)", i, re.I) and not _NV_BLACKLIST.search(i)]
+    txt = f"📚 Catalog {len(_nv['catalog'])} | chat jaise {len(cands)}\nAbhi pool: {', '.join(_nv['chat'])}\n\n" + "\n".join(cands)
+    await update.message.reply_text(txt[:4000])
+
+
 async def groq_boot_test():
-    """Start hote hi ek test call: logs me seedha dikhe ki Groq chal raha hai ya nahi."""
-    await asyncio.sleep(5)
-    t = await call_groq([{"role": "user", "content": "hi"}], model=CHAT_MODEL, max_tokens=60, timeout=20.0, tag="boot")
-    logger.info("✅ Boot test: Groq chal raha hai" if t else f"❌ Boot test FAIL: {_last_fail['msg'] or 'koi key kaam nahi aayi'}")
+    """Start hote hi ek test call: logs me seedha dikhe ki NVIDIA chal raha hai ya nahi. (naam purana, kaam naya)"""
+    await asyncio.sleep(3)
+    await nv_ensure_ready()
+    t = await call_llm([{"role": "system", "content": "Tum Sneha ho."}, {"role": "user", "content": "hi"}], model=CHAT_MODEL,
+                       max_tokens=40, timeout=25.0, tag="boot")
+    logger.info("✅ Boot test: NVIDIA chal raha hai" if t else f"❌ Boot test FAIL: {_last_fail['msg'] or 'koi model kaam nahi aaya'}")
 
 
 async def health_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -3117,7 +3244,7 @@ async def main() -> None:
                      ("syncgroup", syncgroup_command), ("broadcast", broadcast_command),
                      ("broadcaststats", broadcast_stats_command), ("broadcastgc", broadcastgc_command),
                      ("roast", roast_command), ("shayari", shayari_command), ("joke", joke_command),
-                     ("truth", truth_command), ("dare", dare_command), ("ship", ship_command), ("voice", voice_command), ("bw", bw_command), ("health", health_command), ("diag", diag_command), ("gender", gender_command), ("kiss", kiss_command), ("slap", slap_command),
+                     ("truth", truth_command), ("dare", dare_command), ("ship", ship_command), ("voice", voice_command), ("bw", bw_command), ("health", health_command), ("diag", diag_command), ("models", models_command), ("gender", gender_command), ("kiss", kiss_command), ("slap", slap_command),
                      ("hug", hug_command), ("pat", pat_command), ("crush", crush_command),
                      ("profile", profile_command), ("level", profile_command), ("chatters", chatters_command), ("couple", couple_command),
                      ("wordseek", wordseek_help), ("new", wordseek_new), ("new4", wordseek_new4),
