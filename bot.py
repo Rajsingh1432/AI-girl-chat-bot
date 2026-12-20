@@ -71,13 +71,28 @@ VOICE_NAME = os.getenv("VOICE_NAME", "hi-IN-SwaraNeural")
 MAX_MESSAGE_AGE = 180  # Render cold-start me message late pahunchta hai, isliye 15s bahut kam tha
 
 # NVIDIA API key(s): NVIDIA_API_KEY (ek) ya NVIDIA_API_KEYS (comma se). Ek hi account ki key rakhna behtar hai.
-NVIDIA_API_KEYS = [k.strip() for k in (os.getenv("NVIDIA_API_KEYS") or os.getenv("NVIDIA_API_KEY") or "").split(",") if k.strip()]
-NV_BASE = os.getenv("NV_API_BASE", "https://integrate.api.nvidia.com/v1").rstrip("/")
+NVIDIA_API_KEYS = []
+
+# 1) Comma-separated wala (agar use kar rahe ho)
+_raw_keys = os.getenv("NVIDIA_API_KEYS") or os.getenv("NVIDIA_API_KEY") or ""
+for k in _raw_keys.split(","):
+    k = k.strip()
+    if k and k not in NVIDIA_API_KEYS:
+        NVIDIA_API_KEYS.append(k)
+
+# 2) Numbered keys: NVIDIA_API_KEY_1 ... NVIDIA_API_KEY_100
+for i in range(1, 101):
+    k = (os.getenv(f"NVIDIA_API_KEY_{i}") or "").strip()
+    if k and k not in NVIDIA_API_KEYS:
+        NVIDIA_API_KEYS.append(k)
+
+NV_BASE = os.getenv("NV_API_BASE", os.getenv("NVIDIA_API_BASE", "https://integrate.api.nvidia.com/v1")).rstrip("/")
+NVIDIA_API_BASE = NV_BASE  # <-- ye line add kar do (alias)
 
 if not BOT_TOKEN or not NVIDIA_API_KEYS:
-    raise ValueError("BOT_TOKEN aur NVIDIA_API_KEY (nvapi-...) set karna zaroori hai!")
+    raise ValueError("BOT_TOKEN aur kam se kam ek NVIDIA_API_KEY_1 (nvapi-...) set karna zaroori hai!")
 
-logger.info(f"✅ NVIDIA API key(s) loaded: {len(NVIDIA_API_KEYS)} | base {NV_BASE}")
+logger.info(f"✅ Total {len(NVIDIA_API_KEYS)} NVIDIA API keys loaded hui!")
 BOOT_TS = time.time()
 _shared_http = httpx.AsyncClient(timeout=30.0, limits=httpx.Limits(max_connections=100, max_keepalive_connections=30))
 
