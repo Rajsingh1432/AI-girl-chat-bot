@@ -142,7 +142,7 @@ _NV_SMALL_PREF = [
     r"^microsoft/phi-3",
 ]
 _NV_BLACKLIST = re.compile(
-    r"(embed|rerank|reward|guard|safety|parse|vila|clip|retriev|riva|fugatto|diffusion|flux|cosmos|whisper|asr|tts|ocr|coder|math|translate|calibration)",
+    r"(embed|rerank|reward|guard|safety|parse|vila|clip|retriev|riva|fugatto|diffusion|flux|cosmos|whisper|asr|tts|ocr|coder|math|translate|calibration|gemma-3-)",
     re.I
 )
 _NV_DEFAULT_CHAT = ["meta/llama-3.3-70b-instruct", "meta/llama-3.1-70b-instruct"]
