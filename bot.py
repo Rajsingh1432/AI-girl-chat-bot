@@ -124,15 +124,29 @@ _nv_auth_bad_until = 0.0
 _nv_req_today = 0
 _nv_discover_lock = asyncio.Lock()
 
-_NV_CHAT_PREF = [r"^meta/llama-3\.3-70b-instruct$", r"^meta/llama-3\.1-70b-instruct$", r"^mistralai/mistral-large",
-                 r"^qwen/qwen2\.5-72b-instruct$", r"^meta/llama-4-maverick", r"^google/gemma-3-27b-it$",
-                 r"^nvidia/llama-3\.3-nemotron-super-49b", r"^meta/llama-3\.1-405b-instruct$"]
-_NV_SMALL_PREF = [r"^meta/llama-3\.1-8b-instruct$", r"^meta/llama-3\.2-3b-instruct$", r"^google/gemma-3-4b-it$",
-                  r"^mistralai/mistral-7b-instruct", r"^google/gemma-2-9b-it$", r"^microsoft/phi-3"]
-_NV_BLACKLIST = re.compile(r"(embed|rerank|reward|guard|safety|parse|vila|clip|retriev|riva|fugatto|diffusion|flux|cosmos|whisper|asr|tts|-vl|vision|ocr|coder|math|translate|calibration)", re.I)
+_NV_CHAT_PREF = [
+    r"^nvidia/nemotron-3\.5-super-vl-120b-a12b$",     # naya 120B, aapke account par mila tha
+    r"^meta/llama-3\.3-70b-instruct$",
+    r"^nvidia/llama-3\.3-nemotron-super-49b-v1$",
+    r"^meta/llama-3\.1-70b-instruct$",
+    r"^mistralai/mistral-large",
+    r"^qwen/qwen2\.5-72b-instruct$",
+    r"^meta/llama-4-maverick",
+    r"^meta/llama-3\.1-405b-instruct$",
+]
+
+_NV_SMALL_PREF = [
+    r"^meta/llama-3\.1-8b-instruct$",
+    r"^meta/llama-3\.2-3b-instruct$",
+    r"^mistralai/mistral-7b-instruct",
+    r"^microsoft/phi-3",
+]
+_NV_BLACKLIST = re.compile(
+    r"(embed|rerank|reward|guard|safety|parse|vila|clip|retriev|riva|fugatto|diffusion|flux|cosmos|whisper|asr|tts|ocr|coder|math|translate|calibration)",
+    re.I
+)
 _NV_DEFAULT_CHAT = ["meta/llama-3.3-70b-instruct", "meta/llama-3.1-70b-instruct"]
 _NV_DEFAULT_SMALL = ["meta/llama-3.1-8b-instruct"]
-
 
 def _ust(unit) -> dict:
     st = _nv_state.get(unit)
