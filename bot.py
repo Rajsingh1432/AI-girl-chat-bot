@@ -120,6 +120,7 @@ _last_dispatch_time = 0.0
 _nv = {"ready": False, "chat": [], "small": [], "catalog": []}
 _nv_state = {}          # (key_idx, model) -> {"next","cool","dead","req","tok","c429"}
 _nv_no_system = set()   # jin models ko system role pasand nahi (auto detect)
+_nv_no_think = set()    # jin models pe enable_thinking kwarg nahi chalta (400 aaya toh auto detect)
 _nv_auth_bad_until = 0.0
 _nv_req_today = 0
 _nv_discover_lock = asyncio.Lock()
@@ -357,6 +358,9 @@ async def call_llm(messages, *, model=None, temperature=0.8, max_tokens=400, tim
             if unit:
                 break
         if unit is None:
+            if not _last_fail["msg"] or time.time() - _last_fail["ts"] > 30:
+                _last_fail["msg"] = "sab models cooldown me / RPM slot nahi mila"
+                _last_fail["ts"] = time.time()
             break
         tried.add(unit)
         k, mid = unit
@@ -367,6 +371,10 @@ async def call_llm(messages, *, model=None, temperature=0.8, max_tokens=400, tim
         body = {"model": mid, "messages": msgs, "temperature": temperature, "max_tokens": max_tokens}
         if top_p:
             body["top_p"] = top_p
+        # Nemotron 3.5 reasoning model hai: thinking default ON hai aur max_tokens kha jaata hai -> khali reply.
+        # NVIDIA API ref: extra_body={"chat_template_kwargs": {"enable_thinking": False}}
+        if re.search(r"nemotron", mid, re.I) and mid not in _nv_no_think:
+            body["chat_template_kwargs"] = {"enable_thinking": False}
         reset_daily_if_new_day()
         st["req"] += 1
         _nv_req_today += 1
@@ -386,10 +394,12 @@ async def call_llm(messages, *, model=None, temperature=0.8, max_tokens=400, tim
         if code == 200:
             try:
                 data = r.json()
-                text = (data["choices"][0]["message"].get("content") or "").strip()
+                ch0 = data["choices"][0]
+                text = (ch0["message"].get("content") or "").strip()
+                finish = ch0.get("finish_reason") or ""
                 tokens = int((data.get("usage") or {}).get("total_tokens") or 0)
             except Exception:
-                text, tokens = "", 0
+                text, tokens, finish = "", 0, ""
             st["tok"] += tokens
             ts = _tag_stats.setdefault(tag, [0, 0])
             ts[0] += 1
@@ -397,8 +407,8 @@ async def call_llm(messages, *, model=None, temperature=0.8, max_tokens=400, tim
             if text:
                 logger.info(f"🟢 NV [{tag}] {mid.split('/')[-1]} | {tokens} tok | {time.time() - t0:.1f}s")
                 return text
-            logger.warning(f"⚠️ NV [{tag}] {mid} ne khali reply diya, agla model")
-            st["cool"] = time.time() + 10
+            logger.warning(f"⚠️ NV [{tag}] {mid} ne khali reply diya (finish={finish or '?'}) , agla model")
+            st["cool"] = time.time() + 3   # 10s bahut tha: single-model pool me poora bot black-out ho jaata tha
             continue
         body_txt = (r.text or "")[:200]
         _last_fail["msg"] = f"{mid.split('/')[-1]} [{code}]: {body_txt}"
@@ -420,6 +430,12 @@ async def call_llm(messages, *, model=None, temperature=0.8, max_tokens=400, tim
                 logger.error(f"🚫 NV {mid} [{code}] is account pe available nahi, 6 ghante ke liye hata diya: {body_txt[:100]}")
             st["dead"] = time.time() + 6 * 3600
         elif code == 400:
+            if "chat_template_kwargs" in body and mid not in _nv_no_think:
+                _nv_no_think.add(mid)  # ye kwarg is model pe nahi chala: aage hamesha bina kwarg ke
+                tried.discard(unit)
+                attempts -= 1  # ye koi asli failure nahi, dobara try free
+                logger.info(f"ℹ️ {mid}: enable_thinking nahi chala ({body_txt[:80]}), ab bina uske bhejunga")
+                continue
             if "system" in body_txt.lower() and mid not in _nv_no_system:
                 _nv_no_system.add(mid)  # is model ko system role nahi chahiye: dobara try (system ko user me jod ke)
                 tried.discard(unit)
