@@ -3242,7 +3242,10 @@ async def diag_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             lines.append(f"❌ {m} [{st}]: {str(e)[:90]}")
 
     lines.append(f"🗄️ DB: {'OK' if DATABASE_URL else 'NOT SET'}")
-    lines.append(f"🌐 External: {'set' if (EXT_API_BASE and EXT_API_KEY and EXT_API_MODEL) else 'set nahi'}")
+    ext_base = os.getenv("EXT_API_BASE", "").strip()
+    ext_key = os.getenv("EXT_API_KEY", "").strip()
+    ext_model = os.getenv("EXT_API_MODEL", "").strip()
+    lines.append(f"🌐 External: {'set' if (ext_base and ext_key and ext_model) else 'set nahi'}")
     lines.append(f"⚠️ Aakhri fail: {_last_fail['msg'] or 'koi nahi'}")
 
     if working:
