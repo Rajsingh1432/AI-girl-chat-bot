@@ -3256,6 +3256,54 @@ async def health_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                                     f"aakhri update: {((time.time() - _last_update_ts) / 60 if _last_update_ts else -1):.0f} min pehle\n\nEvents (naye pehle):\n{ev}"[:4000])
 
 
+async def models_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    uid = update.effective_user.id if update.effective_user else 0
+    args = context.args or []
+    chat_pool = _nv.get("chat", [])
+    small_pool = _nv.get("small", [])
+    catalog = _nv.get("catalog", [])
+
+    if not args:
+        await update.message.reply_text(
+            f"🧠 NVIDIA Model Status\n"
+            f"🔑 Keys: {len(clients)}\n"
+            f"📚 Catalog: {len(catalog)} models\n"
+            f"💬 Chat pool: {', '.join(chat_pool) or '-'}\n"
+            f"⚡ Small pool: {', '.join(small_pool) or '-'}\n"
+            f"📈 Aaj req: {_nv_req_today}\n"
+            f"⚠️ Last fail: {_last_fail.get('msg') or 'none'}",
+            parse_mode=None
+        )
+        return
+
+    if OWNER_ID and uid != OWNER_ID:
+        await update.message.reply_text("❌ Sirf owner model change kar sakta hai.")
+        return
+
+    if args[0].lower() in ("refresh", "reload"):
+        _nv["ready"] = False
+        if "nv_discover" in globals():
+            await nv_discover(force=True)
+        await update.message.reply_text(
+            f"✅ Pool refresh\n"
+            f"💬 Chat: {', '.join(_nv.get('chat', [])) or '-'}\n"
+            f"⚡ Small: {', '.join(_nv.get('small', [])) or '-'}"
+        )
+        return
+
+    target = args[0].strip()
+    if target in _nv_bad_models:
+        _nv_bad_models.discard(target)
+    if target not in _nv["chat"]:
+        _nv["chat"].insert(0, target)
+        _nv["chat"] = _nv["chat"][:max(NV_POOL_SIZE, 1)]
+
+    await update.message.reply_text(
+        f"✅ `{target}` top par set\n"
+        f"💬 Chat pool: {', '.join(_nv['chat'])}"
+    )
+
+
 async def main() -> None:
     await adb(init_db)
     if DATABASE_URL:
