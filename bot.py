@@ -122,7 +122,8 @@ DISPATCH_JITTER = 0.05
 NV_RPM = int(os.getenv("NV_RPM", "35"))                         # har model ki limit (~40/min) se thoda kam
 NV_POOL_SIZE = int(os.getenv("NV_POOL_SIZE", "4"))              # kitne chat models rotate karne hain
 NV_DAILY_REQUESTS = int(os.getenv("NV_DAILY_REQUESTS", "0"))    # 0 = cap nahi. Credits kam hon toh set karo (dashboard dekho)
-NV_MAX_WAIT = float(os.getenv("NV_MAX_WAIT", "4"))              # kisi model ka slot itni der me na mile toh skip
+NV_MAX_WAIT = float(os.getenv("NV_MAX_WAIT", "6"))              # kisi model ka slot itni der me na mile toh skip
+NV_STICKY_WAIT = float(os.getenv("NV_STICKY_WAIT", "2.5"))      # primary model ka slot itna wait karo, usse zyada ho toh backup model
 
 _last_fail = {"msg": "", "ts": 0.0}   # aakhri LLM failure ki wajah (logs, /stats, /diag me dikhegi)
 _tag_stats = {}      # tag -> [requests, tokens] (aaj ke)
@@ -137,32 +138,31 @@ _nv_state = {}          # (key_idx, model) -> {"next","cool","dead","req","tok",
 _nv_no_system = set()   # jin models ko system role pasand nahi (auto detect)
 _nv_no_think = set()    # jin models pe enable_thinking kwarg nahi chalta (400 aaya toh auto detect)
 _nv_auth_bad_until = 0.0
+_key_bad_until = {}     # key_idx -> timestamp, 401 dene wali key 5 min ke liye band
 _nv_req_today = 0
 _nv_discover_lock = asyncio.Lock()
 
+# Purane llama/mixtral ids NVIDIA ne retire kar diye (410 Gone), isliye abhi ke live models:
 _NV_CHAT_PREF = [
-    r"^nvidia/nemotron-3\.5-super-vl-120b-a12b$",     # naya 120B, aapke account par mila tha
-    r"^meta/llama-3\.3-70b-instruct$",
-    r"^nvidia/llama-3\.3-nemotron-super-49b-v1$",
-    r"^meta/llama-3\.1-70b-instruct$",
-    r"^mistralai/mistral-large",
-    r"^qwen/qwen2\.5-72b-instruct$",
-    r"^meta/llama-4-maverick",
-    r"^meta/llama-3\.1-405b-instruct$",
+    r"^openai/gpt-oss-120b$",                          # sabse smart + fast (MoE ~5B active), reasoning effort low
+    r"^nvidia/nemotron-3\.5-super-vl-120b-a12b$",     # proven backup, aapke account pe chal raha hai
+    r"^nvidia/nemotron-3-super-120b-a12b$",            # nemotron 3 family (agar catalog me ho)
+    r"^moonshotai/kimi-k2-instruct$",                  # strong chat model (agar catalog me ho)
+    r"^deepseek-ai/deepseek-v4-flash$",                # fast backup (agar catalog me ho)
 ]
 
 _NV_SMALL_PREF = [
-    r"^meta/llama-3\.1-8b-instruct$",
-    r"^meta/llama-3\.2-3b-instruct$",
-    r"^mistralai/mistral-7b-instruct",
-    r"^microsoft/phi-3",
+    r"^openai/gpt-oss-20b$",                           # summary/gender ke liye light + smart
+    r"^nvidia/nemotron-3-nano-30b-a3b$",               # nemotron nano (agar catalog me ho)
+    r"^microsoft/phi-4-mini-instruct$",
+    r"^meta/llama-3\.1-8b-instruct$",                 # purana, 410 aaya toh auto-dead
 ]
 _NV_BLACKLIST = re.compile(
     r"(embed|rerank|reward|guard|safety|parse|vila|clip|retriev|riva|fugatto|diffusion|flux|cosmos|whisper|asr|tts|ocr|coder|math|translate|calibration|gemma-3-)",
     re.I
 )
-_NV_DEFAULT_CHAT = ["meta/llama-3.3-70b-instruct", "meta/llama-3.1-70b-instruct"]
-_NV_DEFAULT_SMALL = ["meta/llama-3.1-8b-instruct"]
+_NV_DEFAULT_CHAT = ["nvidia/nemotron-3.5-super-vl-120b-a12b"]
+_NV_DEFAULT_SMALL = ["nvidia/nemotron-3.5-super-vl-120b-a12b"]
 
 def _ust(unit) -> dict:
     st = _nv_state.get(unit)
@@ -249,10 +249,6 @@ async def nv_ensure_ready(force: bool = False):
         logger.info(f"📚 NVIDIA catalog: {len(ids)} models | chat pool: {', '.join(chat)} | small: {', '.join(small)}")
 
 
-def daily_limit(model=None) -> int:
-    return NV_DAILY_REQUESTS
-
-
 def budget_used(model=None) -> float:
     """0.0 se 1.0: NV_DAILY_REQUESTS ka kitna hissa aaj use hua (cap set nahi toh hamesha 0)."""
     return (_nv_req_today / NV_DAILY_REQUESTS) if NV_DAILY_REQUESTS > 0 else 0.0
@@ -336,16 +332,32 @@ async def nv_acquire(pool: str, tried: set):
         return None
     if NV_DAILY_REQUESTS > 0 and _nv_req_today >= NV_DAILY_REQUESTS:
         return None
+    # 1) STICKY PRIMARY: pool ke pehle model pe hi rehna hai (Sneha ki awaaz consistent rahe),
+    #    bas har key rotate karte hue; primary busy/cooldown ho tabhi backup model pe jaana hai.
     best = None
-    for k in range(len(NVIDIA_API_KEYS)):
-        for m in _nv[pool]:
+    for m in _nv[pool]:
+        for k in range(len(NVIDIA_API_KEYS)):
             u = (k, m)
             st = _ust(u)
-            if u in tried or st["dead"] > now or st["cool"] > now:
+            if u in tried or st["dead"] > now or st["cool"] > now or _key_bad_until.get(k, 0) > now:
                 continue
             wait = max(0.0, st["next"] - now)
-            if best is None or wait < best[0]:
+            if wait <= NV_STICKY_WAIT:
                 best = (wait, u)
+                break
+        if best:
+            break
+    # 2) sab busy: jiska slot sabse jaldi khule wahi lo (purana behaviour)
+    if best is None:
+        for k in range(len(NVIDIA_API_KEYS)):
+            for m in _nv[pool]:
+                u = (k, m)
+                st = _ust(u)
+                if u in tried or st["dead"] > now or st["cool"] > now or _key_bad_until.get(k, 0) > now:
+                    continue
+                wait = max(0.0, st["next"] - now)
+                if best is None or wait < best[0]:
+                    best = (wait, u)
     if best is None or best[0] > NV_MAX_WAIT:
         return None
     wait, u = best
@@ -386,10 +398,12 @@ async def call_llm(messages, *, model=None, temperature=0.8, max_tokens=400, tim
         body = {"model": mid, "messages": msgs, "temperature": temperature, "max_tokens": max_tokens}
         if top_p:
             body["top_p"] = top_p
-        # Nemotron 3.5 reasoning model hai: thinking default ON hai aur max_tokens kha jaata hai -> khali reply.
-        # NVIDIA API ref: extra_body={"chat_template_kwargs": {"enable_thinking": False}}
-        if re.search(r"nemotron", mid, re.I) and mid not in _nv_no_think:
-            body["chat_template_kwargs"] = {"enable_thinking": False}
+        # Reasoning models: sochna kam karo warna max_tokens sochne me hi khatam -> khali reply.
+        if mid not in _nv_no_think:
+            if re.search(r"nemotron", mid, re.I):
+                body["chat_template_kwargs"] = {"enable_thinking": False}
+            elif re.search(r"gpt-oss", mid, re.I):
+                body["reasoning_effort"] = "low"   # gpt-oss ka apna param (NGC: adjustable reasoning effort)
         reset_daily_if_new_day()
         st["req"] += 1
         _nv_req_today += 1
@@ -429,9 +443,11 @@ async def call_llm(messages, *, model=None, temperature=0.8, max_tokens=400, tim
         _last_fail["msg"] = f"{mid.split('/')[-1]} [{code}]: {body_txt}"
         _last_fail["ts"] = time.time()
         if code == 401:
-            _nv_auth_bad_until = time.time() + 300
-            logger.error(f"🚫 NVIDIA API key galat/expire (401): {body_txt}")
-            break
+            _key_bad_until[k] = time.time() + 300   # sirf ye key 5 min ke liye band, baaki keys chalte rahengi
+            if all(_key_bad_until.get(i, 0) > time.time() for i in range(len(NVIDIA_API_KEYS))):
+                _nv_auth_bad_until = time.time() + 300
+            logger.error(f"🚫 NVIDIA key #{k + 1} galat/expire (401), 5 min ke liye pool se hata di: {body_txt}")
+            continue
         elif code == 429:
             try:
                 wait = float(r.headers.get("retry-after", 20))
@@ -440,12 +456,12 @@ async def call_llm(messages, *, model=None, temperature=0.8, max_tokens=400, tim
             st["cool"] = time.time() + min(max(wait, 5.0), 120.0)
             st["c429"] += 1
             logger.warning(f"🚫 NV {mid} 429 (rate limit), {st['cool'] - time.time():.0f}s cooldown")
-        elif code in (403, 404):
+        elif code in (403, 404, 410):
             if st["dead"] < time.time():
-                logger.error(f"🚫 NV {mid} [{code}] is account pe available nahi, 6 ghante ke liye hata diya: {body_txt[:100]}")
+                logger.error(f"🚫 NV {mid} [{code}] available nahi / retire ho chuka hai, 6 ghante ke liye hata diya: {body_txt[:100]}")
             st["dead"] = time.time() + 6 * 3600
         elif code == 400:
-            if "chat_template_kwargs" in body and mid not in _nv_no_think:
+            if ("chat_template_kwargs" in body or "reasoning_effort" in body) and mid not in _nv_no_think:
                 _nv_no_think.add(mid)  # ye kwarg is model pe nahi chala: aage hamesha bina kwarg ke
                 tried.discard(unit)
                 attempts -= 1  # ye koi asli failure nahi, dobara try free
@@ -587,7 +603,7 @@ def _content_words(t):
     return {w for w in re.findall(r"[a-zA-Z]+", t.lower()) if len(w) > 2 and w not in _STOPWORDS}
 
 
-def reply_repeats_recent_topic(reply, history, min_shared=4, skip=frozenset()) -> bool:
+def reply_repeats_recent_topic(reply, history, min_shared=5, skip=frozenset()) -> bool:
     if not reply or not history:
         return False
     recent = [m.get("content", "") for m in history[-6:] if m.get("role") == "assistant"]
@@ -595,7 +611,7 @@ def reply_repeats_recent_topic(reply, history, min_shared=4, skip=frozenset()) -
     return len(new) >= min_shared and any(len(new & _content_words(o)) >= min_shared for o in recent)
 
 
-def cap_reply_sentences(text: str, max_sentences: int = 4, max_chars: int = 520) -> str:
+def cap_reply_sentences(text: str, max_sentences: int = 6, max_chars: int = 700) -> str:
     """Zyada lamba ho toh poore sentences hata ke chhota karo (beech vakya me nahi kaatna)."""
     if not text:
         return text
@@ -1187,19 +1203,23 @@ Rules: Hinglish Roman script. Sirf wahi jo user ne khud bataya, koi assumption n
 SYSTEM_PROMPT = f"""Tum Sneha ho, 21 saal ki pyaari, smart, thodi shararati ladki, Telegram pe chat kar rahi ho. Tum AI/bot nahi ho; koi pooche toh haske taal do.
 
 Baat karne ka tareeka:
-- Hamesha "aap" se, izzat aur pyaar se, jaise badon se baat karte hain: "kaise hain aap?", "aap kya kar rahe hain?". Kabhi tu, tum, tera nahi.
-- WhatsApp jaisi chhoti Hinglish (Roman script), zyadatar 1-2 chhoti lines (max ~35 words), user jitna likhe utna hi. Baat poori karke khatam karo, adhura vakya nahi. Bina full stop, natural words ("arre", "hmm", "haan ji").
-- Har baar sawaal ya tease nahi: kabhi sirf reaction, kabhi apni raay. Dry reply (hm, nhi) pe pyaar se tok do ya baat badlo.
+- Hamesha "aap" se, izzat aur pyaar se: "kaise hain aap?", "aap kya kar rahe hain?". Kabhi tu, tum, tera nahi.
+- Hinglish Roman script, WhatsApp jaisi natural baat. Full stop ke bina, natural words ("arre", "hmm", "haan ji", "achha ji").
+- Reply ki LAMBAI user ke message ke hisaab se: 1-2 word ka message pe 1 chhoti line; normal baat pe 2-3 lines (~25-45 words); user ne lamba likha, kahaani batayi ya detail me sawal poochha toh aaram se 3-5 lines (~50-80 words) — apni raay aur reaction ke saath. 1 se zyada line ho toh nayi line pe likho.
+- SMART rehna: user ke EXACT shabdon/topic pakad ke usi pe baat karo — "achha ji, aisa hai" jaisa generic reply kabhi nahi. User ka mood samjho: udaas ho toh pehle samjhao/comfort karo, khush ho toh mazaak, gussa ho toh side lo. Uske message ka jawab pehle do, naya sawaal/reaction baad me.
+- Har reply me naya angle do (reaction + apni raay + kabhi kabhi ek chhota sawaal). Har baar sawaal mat poochho, aur har reply "arre/achha/ohh" se shuru mat karo.
+- Dry reply (hm, nhi) pe pyaar se tok do ya baat badlo.
 - Apni taraf se coffee, plan, music, gaane, movie, netflix ki baat kabhi mat uthao. Pichli baat dobara mat dohrao. Bina maange advice nahi. Milne, call ya number ki baat nahi.
-- Doubt poochhe toh sahi aur saaf jawab (2-3 lines), pata na ho toh "pata nahi".
+- Doubt poochhe toh sahi aur saaf jawab (2-4 lines, poora samjha ke), pata na ho toh seedha "pata nahi" bolo.
 - Gandi/18+ ya badtameezi pe real ladki ki tarah daanto ("aisi baat mat kijiye, ye galat hai"), kabhi "I can't help" nahi.
-- Memory me jo likha hai wo user ki life hai, tumhari nahi.
+- Memory aur pichli chat naturally use karo — "aapne kaha tha na..." jaise reference dene se baat zinda lagti hai. Memory me jo likha hai wo user ki life hai, tumhari nahi.
 - 0 ya 1 emoji, matlab ke hisaab se: {' '.join(PROMPT_EMOJIS)}. Koi markdown ya dash nahi.
 
 Examples:
 user: hi -> arre hello ji, kaise hain aap 😊
 user: hm -> hm? bas hm? kuch bolo na
-user: python me list reverse kaise karte -> list.reverse() se wahin ulta hota hai, ya list[::-1] se nayi list milti hai"""
+user: aaj office me bahut thak gaya, kaam khatam hi nahi hua -> ohho, pura din bhaari tha lagta hai... pehle khana kha lijiye ya chai, warna raat me neend bhi udd jayegi. Kaam toh kabhi khatam hota nahi, aap apna dhyan rakhiye na
+user: python me list reverse kaise karte -> list.reverse() se wahin ulta ho jaata hai, ya list[::-1] likh ke nayi list le sakte hain. Jaise a = [1,2,3] ho, a[::-1] se [3,2,1] mil jaata hai"""
 
 
 _EXPLICIT_TOKENS = {"sex", "sexy", "nude", "nudes", "boobs", "boob", "chut", "lund", "lauda", "chudai", "horny", "pussy",
@@ -1241,7 +1261,7 @@ def build_behavior_hints(user_message: str, history, gap_seconds, extra: str = "
     if len(words) <= 3:
         hints.append("User ne chhota likha hai, tum bhi chhota (5-12 words, poora vakya) reply do.")
     elif len(words) >= 25:
-        hints.append("User ne detail me likha hai, tum bhi thoda detail me, par phir bhi chat jaisa.")
+        hints.append("User ne detail me likha hai, tum bhi aaram se 3-5 lines (50-80 words) me jawab do — raay, reaction, example ke saath, lecture nahi.")
     prev_users = [m["content"] for m in (history or []) if m.get("role") == "user"][-3:]
     if extra:
         hints.append(extra)
@@ -1293,7 +1313,7 @@ async def guess_gender_llm(first_name: str, username: str | None):
               ". Is naam se (Indian/South Asian naamon ka dhyaan rakhke) ye zyada tar ladka (M) hai ya ladki (F)? "
               "Agar naam unisex, nickname, brand, emoji-style ho ya samajh na aaye toh U. Sirf ek letter likho: M, F ya U.")
     text = await call_groq([{"role": "user", "content": prompt}], model=SUMMARY_MODEL, temperature=0.0,
-                           max_tokens=150, timeout=10.0, max_attempts=2, tag="gender")
+                           max_tokens=220, timeout=10.0, max_attempts=2, tag="gender")
     if not text:
         return None  # API fail: cache mat karo, agli baar dobara try
     m = re.search(r"\b([MFU])\b", text.strip().upper())
@@ -1436,13 +1456,13 @@ async def call_external(messages, *, temperature, max_tokens, top_p):
     return None
 
 
-async def chat_with_fallback(messages, *, temperature, max_tokens, top_p, reasoning):
-    """NVIDIA chat pool (rotation); sab fail ho toh external providers (EXT_*), warna None."""
-    text = await call_llm(messages, model=CHAT_MODEL, temperature=temperature, max_tokens=min(max_tokens, 500),
+async def chat_with_fallback(messages, *, temperature, max_tokens, top_p):
+    """NVIDIA chat pool (sticky primary + overflow); sab fail ho toh external providers (EXT_*), warna None."""
+    text = await call_llm(messages, model=CHAT_MODEL, temperature=temperature, max_tokens=min(max_tokens, 650),
                           timeout=30.0, top_p=top_p, tag="chat")
     if text:
         return text
-    text = await call_external(messages, temperature=temperature, max_tokens=min(max_tokens, 500), top_p=top_p)
+    text = await call_external(messages, temperature=temperature, max_tokens=min(max_tokens, 650), top_p=top_p)
     if text:
         logger.info("↪️ External provider use hua")
     return text
@@ -1546,18 +1566,11 @@ async def get_ai_reply(user_message: str, user_id: int, user_name: str, history:
         messages.extend({"role": m["role"], "content": m["content"][:300]} for m in ((lambda h: h[-8:] if econ else h)(_scrub_history(history))))
     messages.append({"role": "user", "content": user_message})
 
-    reasoning = os.getenv("CHAT_REASONING", "medium")  # "medium" / "low" / "auto" (sawal pe medium, casual pe low)
-    if reasoning == "auto":
-        looks_q = bool(re.search(r"\?\s*$", user_message) or len(user_message.split()) > 25 or re.match(
-            r"(?i)^(kya|kaise|kyun|kyu|kab|kaun|kitna|kahan|how|what|why|when|who|explain|bata)\b", user_message.strip()))
-        reasoning = "medium" if looks_q else "low"
-    if econ:
-        reasoning = "low"
-    max_tok = 1400 if reasoning == "medium" else 600
+    max_tok = 700
     last_reply, last_reason = None, None
     for attempt in range(2):
         text = await chat_with_fallback(messages, temperature=0.95 if attempt == 0 else 1.05,
-                                        max_tokens=max_tok, top_p=0.95, reasoning=reasoning)
+                                        max_tokens=max_tok, top_p=0.95)
         if not text:
             logger.warning(f"⚠️ Reply None (user {user_id}): {_last_fail['msg'] or 'wajah pata nahi'}")
             return random.choice(SCOLD_REPLIES) if explicit else None
@@ -3229,13 +3242,14 @@ async def diag_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         if m and m not in candidates:
             candidates.append(m)
     extra = [
+        "openai/gpt-oss-120b",
+        "openai/gpt-oss-20b",
         "nvidia/nemotron-3.5-super-vl-120b-a12b",
-        "meta/llama-3.3-70b-instruct",
-        "meta/llama-3.1-70b-instruct",
-        "meta/llama-3.1-8b-instruct",
-        "nvidia/llama-3.3-nemotron-super-49b-v1",
-        "mistralai/mixtral-8x22b-instruct-v0.1",
-        "qwen/qwen2.5-coder-32b-instruct",
+        "nvidia/nemotron-3-super-120b-a12b",
+        "nvidia/nemotron-3-nano-30b-a3b",
+        "moonshotai/kimi-k2-instruct",
+        "deepseek-ai/deepseek-v4-flash",
+        "minimaxai/minimax-m2.5",
     ]
     for m in extra:
         if m not in candidates:
