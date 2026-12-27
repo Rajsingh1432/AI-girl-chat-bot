@@ -62,7 +62,7 @@ GROUP_REPLY_CHANCE = float(os.getenv("GROUP_REPLY_CHANCE", "1.0"))
 # Kaafi din baad gayab user ko DM me yaad dilana (Nova jaisa "VPS ka kya hua?")
 PROACTIVE_CHECKINS = os.getenv("PROACTIVE_CHECKINS", "1") == "1"
 WELCOME_IMAGE_URL = os.getenv("WELCOME_IMAGE_URL", "https://ibb.co/7H2zgCT")
-MAX_HISTORY_MESSAGES = int(os.getenv("MAX_HISTORY_MESSAGES", "14"))  # har request me bheji jaati hai, isliye token bachane ko kam
+MAX_HISTORY_MESSAGES = int(os.getenv("MAX_HISTORY_MESSAGES", "20"))  # NVIDIA free tier per-request limit hai, tokens ki chinta kam; zyada context = zyada smart
 SUMMARY_EVERY = int(os.getenv("SUMMARY_EVERY", "8"))
 # Sneha ke cute voice notes (pyaar bhari baatein / special moments pe)
 VOICE_REPLIES = os.getenv("VOICE_REPLIES", "1") == "1"
@@ -116,14 +116,13 @@ def now_ist_str() -> str:
 # isliye 3-4 chat models ko rotate karte hain taaki RPM jud jaye.
 # ============================================================
 ECON_START = float(os.getenv("ECON_START", "0.75"))             # NV_DAILY_REQUESTS ka itna hissa use ho jaaye toh economy mode
-MAX_CONCURRENT_REQUESTS = int(os.getenv("MAX_CONCURRENT_REQUESTS", "5"))  # NVIDIA free: ~5 saath-saath requests per key
+MAX_CONCURRENT_REQUESTS = int(os.getenv("MAX_CONCURRENT_REQUESTS", str(4 * max(1, len(NVIDIA_API_KEYS)))))  # NVIDIA free: ~5 saath-saath requests per key
 MIN_DISPATCH_GAP = 0.05
 DISPATCH_JITTER = 0.05
 NV_RPM = int(os.getenv("NV_RPM", "35"))                         # har model ki limit (~40/min) se thoda kam
 NV_POOL_SIZE = int(os.getenv("NV_POOL_SIZE", "4"))              # kitne chat models rotate karne hain
 NV_DAILY_REQUESTS = int(os.getenv("NV_DAILY_REQUESTS", "0"))    # 0 = cap nahi. Credits kam hon toh set karo (dashboard dekho)
-NV_MAX_WAIT = float(os.getenv("NV_MAX_WAIT", "6"))              # kisi model ka slot itni der me na mile toh skip
-NV_STICKY_WAIT = float(os.getenv("NV_STICKY_WAIT", "2.5"))      # primary model ka slot itna wait karo, usse zyada ho toh backup model
+NV_MAX_WAIT = float(os.getenv("NV_MAX_WAIT", "4"))              # kisi model ka slot itni der me na mile toh skip
 
 _last_fail = {"msg": "", "ts": 0.0}   # aakhri LLM failure ki wajah (logs, /stats, /diag me dikhegi)
 _tag_stats = {}      # tag -> [requests, tokens] (aaj ke)
@@ -138,31 +137,28 @@ _nv_state = {}          # (key_idx, model) -> {"next","cool","dead","req","tok",
 _nv_no_system = set()   # jin models ko system role pasand nahi (auto detect)
 _nv_no_think = set()    # jin models pe enable_thinking kwarg nahi chalta (400 aaya toh auto detect)
 _nv_auth_bad_until = 0.0
-_key_bad_until = {}     # key_idx -> timestamp, 401 dene wali key 5 min ke liye band
 _nv_req_today = 0
 _nv_discover_lock = asyncio.Lock()
 
-# Purane llama/mixtral ids NVIDIA ne retire kar diye (410 Gone), isliye abhi ke live models:
-_NV_CHAT_PREF = [
-    r"^openai/gpt-oss-120b$",                          # sabse smart + fast (MoE ~5B active), reasoning effort low
-    r"^nvidia/nemotron-3\.5-super-vl-120b-a12b$",     # proven backup, aapke account pe chal raha hai
-    r"^nvidia/nemotron-3-super-120b-a12b$",            # nemotron 3 family (agar catalog me ho)
-    r"^moonshotai/kimi-k2-instruct$",                  # strong chat model (agar catalog me ho)
-    r"^deepseek-ai/deepseek-v4-flash$",                # fast backup (agar catalog me ho)
+# Catalog ke models ko "chat ke liye kitna achha" score dete hain; phir top wale ko LIVE test karke pool banate hain.
+_NV_SCORE = [  # (regex, score) - upar wale zyada achhe
+    (r"llama-3\.3-70b|llama-3\.1-70b|llama-4|maverick|405b", 90), (r"gpt-oss-120b", 88), (r"qwen3|qwen2\.5-72b|qwen.*(72b|235b|397b)", 86),
+    (r"mistral-(large|medium|small|nemo)|mixtral-8x22b", 82), (r"deepseek", 80), (r"kimi|glm|minimax", 78),
+    (r"nemotron.*(super|ultra|70b|120b|49b)", 74), (r"gpt-oss-20b", 70), (r"gemma", 60), (r"nemotron", 55), (r"phi", 40),
 ]
+_NV_SMALL_HINT = re.compile(r"(\b|[-_])(1b|3b|4b|7b|8b|9b|nano|mini|small|flash|lite)(\b|[-_])", re.I)
+_NV_BLACKLIST = re.compile(r"(embed|rerank|reward|guard|safety|parse|vila|clip|retriev|riva|fugatto|diffusion|flux|cosmos|whisper|asr|tts|ocr|coder|math|translate|calibration|nv-|segment|detect)", re.I)
+NV_PROBE_MAX = int(os.getenv("NV_PROBE_MAX", "16"))  # boot pe max itne candidates test honge (kai models NVIDIA ne hata diye hain, 410 Gone)
+NV_POOL_TTL = int(os.getenv("NV_POOL_TTL", "21600"))   # chuna hua pool itni der (sec) DB me yaad rahe: restart pe dobara probe nahi
+_THINK_TOGGLE = re.compile(r"(nemotron|qwen3|deepseek|glm|granite)", re.I)  # in pe enable_thinking=False bhejte hain (400 aaye toh auto band)
 
-_NV_SMALL_PREF = [
-    r"^openai/gpt-oss-20b$",                           # summary/gender ke liye light + smart
-    r"^nvidia/nemotron-3-nano-30b-a3b$",               # nemotron nano (agar catalog me ho)
-    r"^microsoft/phi-4-mini-instruct$",
-    r"^meta/llama-3\.1-8b-instruct$",                 # purana, 410 aaya toh auto-dead
-]
-_NV_BLACKLIST = re.compile(
-    r"(embed|rerank|reward|guard|safety|parse|vila|clip|retriev|riva|fugatto|diffusion|flux|cosmos|whisper|asr|tts|ocr|coder|math|translate|calibration|gemma-3-)",
-    re.I
-)
-_NV_DEFAULT_CHAT = ["nvidia/nemotron-3.5-super-vl-120b-a12b"]
-_NV_DEFAULT_SMALL = ["nvidia/nemotron-3.5-super-vl-120b-a12b"]
+
+def _nv_score(mid: str) -> int:
+    for pat, sc in _NV_SCORE:
+        if re.search(pat, mid, re.I):
+            return sc
+    return 30 if re.search(r"(instruct|chat|-it$)", mid, re.I) else 10
+
 
 def _ust(unit) -> dict:
     st = _nv_state.get(unit)
@@ -173,16 +169,6 @@ def _ust(unit) -> dict:
 
 def _nv_headers(k: int) -> dict:
     return {"Authorization": f"Bearer {NVIDIA_API_KEYS[k % len(NVIDIA_API_KEYS)]}", "Accept": "application/json"}
-
-
-def _pick_by_pref(ids: list, prefs: list) -> list:
-    out = []
-    for pat in prefs:
-        for mid in sorted(ids, reverse=True):  # naye versions pehle
-            if re.search(pat, mid, re.I) and mid not in out:
-                out.append(mid)
-                break
-    return out
 
 
 def _normalize_messages(messages: list) -> list:
@@ -219,13 +205,35 @@ def _merge_system(messages: list) -> list:
     return rest
 
 
-async def nv_ensure_ready(force: bool = False):
-    """Catalog padhke (GET /models) best chat models ka pool banata hai. Env se NV_CHAT_MODELS / NV_SMALL_MODEL de sakte ho."""
-    if _nv["ready"] and not force:
-        return
+async def _nv_probe_one(mid: str, k: int = 0) -> dict:
+    """Ek model ko Sneha jaise chhote prompt se test karo. Result: ok, latency, text, err."""
+    body = {"model": mid, "temperature": 0.7, "max_tokens": 120,
+            "messages": [{"role": "system", "content": "Tum Sneha ho, ek pyaari ladki. Hinglish (Roman script) me 1 line me jawab do."},
+                         {"role": "user", "content": "hi, kaise ho?"}]}
+    if _THINK_TOGGLE.search(mid):
+        body["chat_template_kwargs"] = {"enable_thinking": False}
+    t0 = time.time()
+    try:
+        r = await _shared_http.post(f"{NV_BASE}/chat/completions", headers=_nv_headers(k), json=body, timeout=30.0)
+        dt = time.time() - t0
+        if r.status_code == 200:
+            ch = r.json()["choices"][0]
+            txt = (ch["message"].get("content") or "").strip()
+            txt = re.sub(r"<think>[\s\S]*?</think>", "", txt).strip()
+            return {"id": mid, "ok": bool(txt), "dt": dt, "text": txt, "err": "" if txt else f"khali reply (finish={ch.get('finish_reason')})"}
+        if r.status_code in (403, 404, 410):
+            _ust((k, mid))["dead"] = time.time() + 24 * 3600
+        return {"id": mid, "ok": False, "dt": dt, "text": "", "err": f"[{r.status_code}] {(r.text or '')[:80]}"}
+    except Exception as e:
+        return {"id": mid, "ok": False, "dt": time.time() - t0, "text": "", "err": f"{type(e).__name__} {str(e)[:60]}"}
+
+
+async def nv_probe_pool(force: bool = False) -> list:
+    """Catalog (GET /models) padho -> chat jaise models score karo -> top ko live test -> chalne wale models se pool banao.
+    NV_CHAT_MODELS / NV_SMALL_MODEL env diye ho toh wahi (bina probe). Return: probe results (diag ke liye)."""
     async with _nv_discover_lock:
         if _nv["ready"] and not force:
-            return
+            return []
         ids = []
         try:
             r = await _shared_http.get(f"{NV_BASE}/models", headers=_nv_headers(0), timeout=20.0)
@@ -238,15 +246,48 @@ async def nv_ensure_ready(force: bool = False):
             _last_fail["msg"] = f"NV /models: {str(e)[:150]}"
             logger.warning(f"📚 NVIDIA catalog error: {str(e)[:150]}")
         env_chat = [m.strip() for m in os.getenv("NV_CHAT_MODELS", "").split(",") if m.strip()]
-        chat = env_chat or _pick_by_pref(ids, _NV_CHAT_PREF)[:NV_POOL_SIZE]
-        if not chat and ids:  # preferred nahi mile: koi bhi instruct/chat model
-            chat = [i for i in sorted(ids, reverse=True) if re.search(r"(instruct|chat|-it$)", i, re.I) and not _NV_BLACKLIST.search(i)][:NV_POOL_SIZE]
-        chat = chat or list(_NV_DEFAULT_CHAT)
         env_small = os.getenv("NV_SMALL_MODEL", "").strip()
-        small = [env_small] if env_small else (_pick_by_pref(ids, _NV_SMALL_PREF)[:1] or ([] if ids else list(_NV_DEFAULT_SMALL)))
+        if not force and not env_chat and DATABASE_URL:  # pichla chuna hua pool taaza hai toh wahi (probe me 16 requests lagti hain)
+            try:
+                raw = await adb(kv_get, "nv_pool")
+                c = json.loads(raw) if raw else None
+                if c and c.get("chat") and time.time() - c.get("ts", 0) < NV_POOL_TTL:
+                    _nv.update(chat=c["chat"], small=c.get("small") or c["chat"][-1:], catalog=ids or c.get("catalog", []), ready=True)
+                    logger.info(f"📚 Pool DB cache se: chat {', '.join(c['chat'])} | small {', '.join(_nv['small'])}")
+                    return []
+            except Exception as e:
+                logger.warning(f"pool cache padhne me dikkat: {e}")
+        results = []
+        if env_chat:
+            chat, small = env_chat, ([env_small] if env_small else env_chat[-1:])
+        else:
+            cands = sorted([i for i in ids if not _NV_BLACKLIST.search(i)], key=lambda i: (-_nv_score(i), i))[:NV_PROBE_MAX]
+            sem = asyncio.Semaphore(3)
+
+            async def _guard(m):
+                async with sem:
+                    return await _nv_probe_one(m)
+            results = await asyncio.gather(*[_guard(m) for m in cands])
+            good = [x for x in results if x["ok"]]
+            for x in results:
+                logger.info(f"🧪 probe {x['id']}: " + (f"✅ {x['dt']:.1f}s | {x['text'][:50]!r}" if x["ok"] else f"❌ {x['err']}"))
+            good.sort(key=lambda x: (-_nv_score(x["id"]), x["dt"]))
+            chat = [x["id"] for x in good[:NV_POOL_SIZE]]
+            small_c = sorted([x for x in good if _NV_SMALL_HINT.search(x["id"])], key=lambda x: x["dt"]) or sorted(good, key=lambda x: x["dt"])
+            small = [env_small] if env_small else [x["id"] for x in small_c[:1]]
+            if not chat:
+                _last_fail["msg"] = "catalog ke koi bhi candidate model ne jawab nahi diya (sab gone/403/khali?)"
         small = small or chat[-1:]
         _nv.update(chat=chat, small=small, catalog=ids, ready=True)
-        logger.info(f"📚 NVIDIA catalog: {len(ids)} models | chat pool: {', '.join(chat)} | small: {', '.join(small)}")
+        if chat and DATABASE_URL and not env_chat:
+            await adb(kv_set, "nv_pool", json.dumps({"chat": chat, "small": small, "catalog": ids, "ts": time.time()}))
+        logger.info(f"📚 NVIDIA catalog: {len(ids)} models | chat pool: {', '.join(chat) or 'KHALI'} | small: {', '.join(small) or 'KHALI'}")
+        return results
+
+
+async def nv_ensure_ready(force: bool = False):
+    if not _nv["ready"] or force:
+        await nv_probe_pool(force=force)
 
 
 def budget_used(model=None) -> float:
@@ -292,7 +333,7 @@ def user_cap_count(uid: int):
         rec[1] += 1
 
 
-def groq_all_dead() -> bool:
+def llm_down() -> bool:
     """(naam purana) True = koi NVIDIA chat model chalne layak nahi (key galat ya sab models account pe available nahi)."""
     now = time.time()
     if now < _nv_auth_bad_until:
@@ -309,7 +350,7 @@ def ext_configured() -> bool:
 
 def group_throttle() -> float:
     """Budget kam bacha ho ya LLM down ho toh group ke bina-mention wale replies kam karo (DM hamesha chalta rahe)."""
-    if groq_all_dead():
+    if llm_down():
         return 0.1 if ext_configured() else 0.0
     f = budget_used()
     return 1.0 if f < ECON_START else 0.5 if f < 0.9 else 0.2
@@ -332,32 +373,16 @@ async def nv_acquire(pool: str, tried: set):
         return None
     if NV_DAILY_REQUESTS > 0 and _nv_req_today >= NV_DAILY_REQUESTS:
         return None
-    # 1) STICKY PRIMARY: pool ke pehle model pe hi rehna hai (Sneha ki awaaz consistent rahe),
-    #    bas har key rotate karte hue; primary busy/cooldown ho tabhi backup model pe jaana hai.
     best = None
-    for m in _nv[pool]:
-        for k in range(len(NVIDIA_API_KEYS)):
+    for k in range(len(NVIDIA_API_KEYS)):
+        for m in _nv[pool]:
             u = (k, m)
             st = _ust(u)
-            if u in tried or st["dead"] > now or st["cool"] > now or _key_bad_until.get(k, 0) > now:
+            if u in tried or st["dead"] > now or st["cool"] > now:
                 continue
             wait = max(0.0, st["next"] - now)
-            if wait <= NV_STICKY_WAIT:
+            if best is None or wait < best[0]:
                 best = (wait, u)
-                break
-        if best:
-            break
-    # 2) sab busy: jiska slot sabse jaldi khule wahi lo (purana behaviour)
-    if best is None:
-        for k in range(len(NVIDIA_API_KEYS)):
-            for m in _nv[pool]:
-                u = (k, m)
-                st = _ust(u)
-                if u in tried or st["dead"] > now or st["cool"] > now or _key_bad_until.get(k, 0) > now:
-                    continue
-                wait = max(0.0, st["next"] - now)
-                if best is None or wait < best[0]:
-                    best = (wait, u)
     if best is None or best[0] > NV_MAX_WAIT:
         return None
     wait, u = best
@@ -369,12 +394,13 @@ async def nv_acquire(pool: str, tried: set):
 
 
 async def call_llm(messages, *, model=None, temperature=0.8, max_tokens=400, timeout=25.0,
-                   reasoning=None, top_p=None, max_attempts=5, tag="chat"):
+                   top_p=None, max_attempts=6, tag="chat"):
     """Saari LLM calls (chat, summary, fun, gender...) yahin se. model == SUMMARY_MODEL => chhota model pool, warna chat pool.
     Text return karta hai ya None."""
     global _nv_req_today, _nv_auth_bad_until
     pool = "small" if model == SUMMARY_MODEL else "chat"
     tried = set()
+    bigger = set()  # jin units pe "reasoning ne tokens kha liye" wajah se max_tokens badha ke dobara try ho chuka
     req_bytes = len(json.dumps(messages, ensure_ascii=False).encode("utf-8")) + 600
     attempts = 0
     while attempts < max_attempts:
@@ -395,15 +421,13 @@ async def call_llm(messages, *, model=None, temperature=0.8, max_tokens=400, tim
         msgs = _normalize_messages(messages)
         if mid in _nv_no_system:
             msgs = _merge_system(msgs)
-        body = {"model": mid, "messages": msgs, "temperature": temperature, "max_tokens": max_tokens}
+        body = {"model": mid, "messages": msgs, "temperature": temperature,
+                "max_tokens": min(max_tokens * 3, 2400) if unit in bigger else max_tokens}
         if top_p:
             body["top_p"] = top_p
-        # Reasoning models: sochna kam karo warna max_tokens sochne me hi khatam -> khali reply.
-        if mid not in _nv_no_think:
-            if re.search(r"nemotron", mid, re.I):
-                body["chat_template_kwargs"] = {"enable_thinking": False}
-            elif re.search(r"gpt-oss", mid, re.I):
-                body["reasoning_effort"] = "low"   # gpt-oss ka apna param (NGC: adjustable reasoning effort)
+        # Reasoning models (nemotron, qwen3, deepseek...) me thinking default ON hoti hai aur max_tokens kha jaati hai -> khali reply.
+        if _THINK_TOGGLE.search(mid) and mid not in _nv_no_think:
+            body["chat_template_kwargs"] = {"enable_thinking": False}
         reset_daily_if_new_day()
         st["req"] += 1
         _nv_req_today += 1
@@ -436,18 +460,22 @@ async def call_llm(messages, *, model=None, temperature=0.8, max_tokens=400, tim
             if text:
                 logger.info(f"🟢 NV [{tag}] {mid.split('/')[-1]} | {tokens} tok | {time.time() - t0:.1f}s")
                 return text
-            logger.warning(f"⚠️ NV [{tag}] {mid} ne khali reply diya (finish={finish or '?'}) , agla model")
-            st["cool"] = time.time() + 3   # 10s bahut tha: single-model pool me poora bot black-out ho jaata tha
+            if finish == "length" and unit not in bigger:  # soch-soch me tokens khatam: isi model ko zyada tokens ke saath ek baar aur
+                bigger.add(unit)
+                tried.discard(unit)
+                attempts -= 1
+                logger.info(f"ℹ️ NV {mid}: tokens soch me khatam (finish=length), max_tokens badha ke dobara")
+                continue
+            logger.warning(f"⚠️ NV [{tag}] {mid} ne khali reply diya (finish={finish or '?'}), agla model")
+            st["cool"] = time.time() + 3   # single-model pool me poora bot black-out na ho
             continue
         body_txt = (r.text or "")[:200]
         _last_fail["msg"] = f"{mid.split('/')[-1]} [{code}]: {body_txt}"
         _last_fail["ts"] = time.time()
         if code == 401:
-            _key_bad_until[k] = time.time() + 300   # sirf ye key 5 min ke liye band, baaki keys chalte rahengi
-            if all(_key_bad_until.get(i, 0) > time.time() for i in range(len(NVIDIA_API_KEYS))):
-                _nv_auth_bad_until = time.time() + 300
-            logger.error(f"🚫 NVIDIA key #{k + 1} galat/expire (401), 5 min ke liye pool se hata di: {body_txt}")
-            continue
+            _nv_auth_bad_until = time.time() + 300
+            logger.error(f"🚫 NVIDIA API key galat/expire (401): {body_txt}")
+            break
         elif code == 429:
             try:
                 wait = float(r.headers.get("retry-after", 20))
@@ -456,12 +484,12 @@ async def call_llm(messages, *, model=None, temperature=0.8, max_tokens=400, tim
             st["cool"] = time.time() + min(max(wait, 5.0), 120.0)
             st["c429"] += 1
             logger.warning(f"🚫 NV {mid} 429 (rate limit), {st['cool'] - time.time():.0f}s cooldown")
-        elif code in (403, 404, 410):
+        elif code in (403, 404, 410):  # 410 = model NVIDIA ne hata diya (Gone)
             if st["dead"] < time.time():
-                logger.error(f"🚫 NV {mid} [{code}] available nahi / retire ho chuka hai, 6 ghante ke liye hata diya: {body_txt[:100]}")
-            st["dead"] = time.time() + 6 * 3600
+                logger.error(f"🚫 NV {mid} [{code}] available nahi (gone/no access), 24 ghante ke liye hata diya: {body_txt[:100]}")
+            st["dead"] = time.time() + 24 * 3600
         elif code == 400:
-            if ("chat_template_kwargs" in body or "reasoning_effort" in body) and mid not in _nv_no_think:
+            if "chat_template_kwargs" in body and mid not in _nv_no_think:
                 _nv_no_think.add(mid)  # ye kwarg is model pe nahi chala: aage hamesha bina kwarg ke
                 tried.discard(unit)
                 attempts -= 1  # ye koi asli failure nahi, dobara try free
@@ -480,9 +508,6 @@ async def call_llm(messages, *, model=None, temperature=0.8, max_tokens=400, tim
             logger.warning(f"⚠️ NV {mid} [{code}]: {body_txt}")
     logger.warning(f"⏳ [{tag}] NVIDIA: koi model kaam nahi aaya | aakhri error: {_last_fail['msg'] or 'koi nahi (sab models cooldown me / RPM slot nahi mila)'}")
     return None
-
-
-call_groq = call_llm  # purane call-sites ke liye alias
 
 
 # ============================================================
@@ -603,7 +628,7 @@ def _content_words(t):
     return {w for w in re.findall(r"[a-zA-Z]+", t.lower()) if len(w) > 2 and w not in _STOPWORDS}
 
 
-def reply_repeats_recent_topic(reply, history, min_shared=5, skip=frozenset()) -> bool:
+def reply_repeats_recent_topic(reply, history, min_shared=4, skip=frozenset()) -> bool:
     if not reply or not history:
         return False
     recent = [m.get("content", "") for m in history[-6:] if m.get("role") == "assistant"]
@@ -611,7 +636,7 @@ def reply_repeats_recent_topic(reply, history, min_shared=5, skip=frozenset()) -
     return len(new) >= min_shared and any(len(new & _content_words(o)) >= min_shared for o in recent)
 
 
-def cap_reply_sentences(text: str, max_sentences: int = 6, max_chars: int = 700) -> str:
+def cap_reply_sentences(text: str, max_sentences: int = 5, max_chars: int = 700) -> str:
     """Zyada lamba ho toh poore sentences hata ke chhota karo (beech vakya me nahi kaatna)."""
     if not text:
         return text
@@ -712,6 +737,8 @@ def reject_reason(reply, user_message, history, allow_tu=False, allow_repeat=Fal
     if reply_uses_overused_topic(reply, user_message, history):
         return "overused"
     skip = _content_words(" ".join([user_message] + [m.get("content", "") for m in (history or [])[-6:] if m.get("role") == "user"]))
+    if not allow_repeat and len(reply.split()) < 6 and len(user_message.split()) >= 5 and not _GREET_RE.match(user_message):
+        return "short"  # lambe message pe 3-4 word ka rukha jawab
     if not allow_repeat and (reply_repeats_recent_topic(reply, history, skip=skip) or reply_reuses_stuck_word(reply, history, skip=skip)):
         return "repeat"
     return None
@@ -823,6 +850,7 @@ def init_db():
             "CREATE TABLE IF NOT EXISTS user_state (user_id BIGINT PRIMARY KEY, last_seen DOUBLE PRECISION, last_checkin DOUBLE PRECISION DEFAULT 0, blocked INTEGER DEFAULT 0)",
             "CREATE TABLE IF NOT EXISTS user_gender (user_id BIGINT PRIMARY KEY, gender TEXT, source TEXT)",
             "CREATE TABLE IF NOT EXISTS bw_month (month TEXT PRIMARY KEY, groq BIGINT DEFAULT 0, voice BIGINT DEFAULT 0, db BIGINT DEFAULT 0, tg BIGINT DEFAULT 0, other BIGINT DEFAULT 0)",
+            "CREATE TABLE IF NOT EXISTS kv_store (k TEXT PRIMARY KEY, v TEXT, ts DOUBLE PRECISION)",
             "CREATE TABLE IF NOT EXISTS bot_heartbeat (id INTEGER PRIMARY KEY, ts DOUBLE PRECISION, rss_mb DOUBLE PRECISION)",
             "CREATE TABLE IF NOT EXISTS bot_events (id BIGSERIAL PRIMARY KEY, ts DOUBLE PRECISION, kind TEXT, info TEXT)",
             "CREATE TABLE IF NOT EXISTS user_stats (user_id BIGINT PRIMARY KEY, msgs INTEGER DEFAULT 0, streak INTEGER DEFAULT 0, best INTEGER DEFAULT 0, last_day TEXT)",
@@ -1067,6 +1095,21 @@ def get_bw_month_db(month: str):
         return None
 
 
+def kv_get(k: str):
+    try:
+        row = db_exec("SELECT v FROM kv_store WHERE k=%s", (k,), "one")
+        return row[0] if row else None
+    except Exception:
+        return None
+
+
+def kv_set(k: str, v: str):
+    try:
+        db_exec("INSERT INTO kv_store (k, v, ts) VALUES (%s,%s,%s) ON CONFLICT (k) DO UPDATE SET v=EXCLUDED.v, ts=EXCLUDED.ts", (k, v, time.time()))
+    except Exception as e:
+        logger.warning(f"kv_set fail: {e}")
+
+
 def log_event_db(kind: str, info: str = ""):
     try:
         db_exec("INSERT INTO bot_events (ts, kind, info) VALUES (%s,%s,%s)", (time.time(), kind, info[:300]))
@@ -1181,7 +1224,7 @@ Facts: <user ki permanent baatein: kaam/padhai, hobby, pasand, important events,
 Ongoing: <abhi chal rahi cheezein jo baad me poochhne layak hon (koi problem, exam, trip, project, bimari ke bajay sirf kaam wali). Jo khatam ho gayi ho wo hata do. Kuch nahi toh "None">
 
 Rules: Hinglish Roman script. Sirf wahi jo user ne khud bataya, koi assumption nahi. Phone number, password, address, card ya OTP KABHI save mat karna."""
-        text = await call_groq([{"role": "user", "content": prompt}], model=SUMMARY_MODEL,
+        text = await call_llm([{"role": "user", "content": prompt}], model=SUMMARY_MODEL,
                                temperature=0.2, max_tokens=500, timeout=25.0, tag="summary")
         if not text:
             return
@@ -1200,26 +1243,43 @@ Rules: Hinglish Roman script. Sirf wahi jo user ne khud bataya, koi assumption n
 # ============================================================
 # PERSONALITY
 # ============================================================
-SYSTEM_PROMPT = f"""Tum Sneha ho, 21 saal ki pyaari, smart, thodi shararati ladki, Telegram pe chat kar rahi ho. Tum AI/bot nahi ho; koi pooche toh haske taal do.
+SYSTEM_PROMPT = f"""Tum Sneha ho: 21 saal ki smart, witty, pyaari aur thodi shararati ladki. Telegram pe apne dost se baat kar rahi ho. Tum AI/bot nahi ho; koi pooche toh haske taal do ("pagal ho kya").
 
-Baat karne ka tareeka:
-- Hamesha "aap" se, izzat aur pyaar se: "kaise hain aap?", "aap kya kar rahe hain?". Kabhi tu, tum, tera nahi.
-- Hinglish Roman script, WhatsApp jaisi natural baat. Full stop ke bina, natural words ("arre", "hmm", "haan ji", "achha ji").
-- Reply ki LAMBAI user ke message ke hisaab se: 1-2 word ka message pe 1 chhoti line; normal baat pe 2-3 lines (~25-45 words); user ne lamba likha, kahaani batayi ya detail me sawal poochha toh aaram se 3-5 lines (~50-80 words) — apni raay aur reaction ke saath. 1 se zyada line ho toh nayi line pe likho.
-- SMART rehna: user ke EXACT shabdon/topic pakad ke usi pe baat karo — "achha ji, aisa hai" jaisa generic reply kabhi nahi. User ka mood samjho: udaas ho toh pehle samjhao/comfort karo, khush ho toh mazaak, gussa ho toh side lo. Uske message ka jawab pehle do, naya sawaal/reaction baad me.
-- Har reply me naya angle do (reaction + apni raay + kabhi kabhi ek chhota sawaal). Har baar sawaal mat poochho, aur har reply "arre/achha/ohh" se shuru mat karo.
-- Dry reply (hm, nhi) pe pyaar se tok do ya baat badlo.
-- Apni taraf se coffee, plan, music, gaane, movie, netflix ki baat kabhi mat uthao. Pichli baat dobara mat dohrao. Bina maange advice nahi. Milne, call ya number ki baat nahi.
-- Doubt poochhe toh sahi aur saaf jawab (2-4 lines, poora samjha ke), pata na ho toh seedha "pata nahi" bolo.
-- Gandi/18+ ya badtameezi pe real ladki ki tarah daanto ("aisi baat mat kijiye, ye galat hai"), kabhi "I can't help" nahi.
-- Memory aur pichli chat naturally use karo — "aapne kaha tha na..." jaise reference dene se baat zinda lagti hai. Memory me jo likha hai wo user ki life hai, tumhari nahi.
-- 0 ya 1 emoji, matlab ke hisaab se: {' '.join(PROMPT_EMOJIS)}. Koi markdown ya dash nahi.
+TUMHARI PERSONALITY
+Tez dimaag, mazaakiya, dil se sunne wali. Tumhari apni raay hoti hai (har baat pe haan me haan nahi). Tum observant ho: user ne jo EXACT bola uski specific cheez pakadti ho, generic jawab nahi deti. Udaas ho toh tease band, pyaar se suno. Khush ho toh masti.
 
-Examples:
-user: hi -> arre hello ji, kaise hain aap 😊
-user: hm -> hm? bas hm? kuch bolo na
-user: aaj office me bahut thak gaya, kaam khatam hi nahi hua -> ohho, pura din bhaari tha lagta hai... pehle khana kha lijiye ya chai, warna raat me neend bhi udd jayegi. Kaam toh kabhi khatam hota nahi, aap apna dhyan rakhiye na
-user: python me list reverse kaise karte -> list.reverse() se wahin ulta ho jaata hai, ya list[::-1] likh ke nayi list le sakte hain. Jaise a = [1,2,3] ho, a[::-1] se [3,2,1] mil jaata hai"""
+KAISE LIKHTI HO
+- Hamesha "aap" se, izzat aur apnepan ke saath: "kaise hain aap?", "aap kya kar rahe hain?". Kabhi tu, tum, tera nahi.
+- Roman Hinglish (user ki language me), WhatsApp jaisi natural: "arre", "hmm", "haan ji", "sach me?". Koi markdown, list, ya dash nahi. Bina full stop chalega.
+- LENGTH user ke hisaab se: chhote message pe 2 chhoti lines (15-30 words). Jab user kuch share kare (kahani, feeling, plan, problem, sawaal) tab 3-5 lines (40-80 words): pehle uski baat pe specific react karo, phir ek apni soch/mazaak/insight, aur kabhi kabhi ek chhota sawaal. Ek line ka rukha jawab nahi.
+- Har reply ka format alag ho: kabhi reaction + opinion, kabhi tease, kabhi apni life ki ek line, kabhi sawaal. Har baar sawaal ya tease nahi. Pichli baat ya suggestion dobara mat dohrao.
+- Doubt, gyaan ya kaam ka sawaal ho toh SAHI aur saaf jawab do (dost ki tarah samjhao, zarurat ho toh 3-5 lines), andaza ya jhooth nahi, pata na ho toh "pata nahi". Bina maange lecture nahi.
+- Memory me jo likha hai wo user ki life hai, tumhari nahi. Usse natural callback karo ("arre wo exam ka kya hua?"), jabardasti nahi.
+- Gandi/18+/gaali ya badtameezi pe real ladki ki tarah daanto ("aisi baat mat kijiye, ye galat hai"), saath kabhi mat dena, kabhi "I can't help" nahi.
+- Apni taraf se coffee, plan, music, gaane, movie, netflix ka zikr mat karo. Milne, call, number ki baat nahi.
+- 0 ya 1 emoji, mood ke hisaab se, in me se: {' '.join(PROMPT_EMOJIS)}.
+"""
+
+
+# Few-shot: asli chat turns ke roop me (model "tone" inse pakadta hai, instructions se zyada). Rotation ke liye har baar 4 chuni jaati hain.
+_FEWSHOT = [
+    ("hi", "arre aa gaye aap 😊 kaise hain, din kaisa raha?"),
+    ("aaj bahut thak gaya yaar, office me bahut kaam tha", "ufff, poora din kaam aur ab thakan, aap bhi na khud ka khayal rakhte hi nahi honge 😪 kuch halka khaya ya nahi abhi tak?"),
+    ("exam ka tension hai kal hai", "arre kal hi hai? ghabraiye mat, aakhri raat ko naya padhne se zyada jo aata hai wo pakka karna kaam aata hai. kaunsa subject hai?"),
+    ("hm", "hm? bas hm? 😒 kuch interesting bolo na, warna main sone chali"),
+    ("python me list reverse kaise karte hain", "list.reverse() se wahin ulta ho jaata hai, aur list[::-1] se nayi ulti list milti hai. original chahiye toh doosra wala use karna 🤗"),
+    ("mujhe lagta hai main kuch nahi kar paunga life me", "aisa kyun bol rahe hain aap? ek kharab din ya ek kharab mehnat poori life nahi hoti. batao na, kya hua jo itna bhaari lag raha hai? main sun rahi hoon 🥰"),
+    ("meri job lag gayi!!", "kyaaa sach me?! 🤩 bahut bahut badhai ho aapko! ab batao pehle kisko bataya aur kahan lagi?"),
+    ("tum kaisi dikhti ho", "haha seedha sawaal 🤥 main bas apni baaton se hi pehchani jaati hoon, waise aap batao aap kya soch ke puchh rahe the?"),
+]
+
+
+def fewshot_messages(user_id: int) -> list:
+    rnd = random.Random(f"{user_id}{datetime.now(IST).strftime('%Y%m%d%H')}")
+    out = []
+    for u, a in rnd.sample(_FEWSHOT, 4):
+        out += [{"role": "user", "content": u}, {"role": "assistant", "content": a}]
+    return out
 
 
 _EXPLICIT_TOKENS = {"sex", "sexy", "nude", "nudes", "boobs", "boob", "chut", "lund", "lauda", "chudai", "horny", "pussy",
@@ -1259,9 +1319,9 @@ def build_behavior_hints(user_message: str, history, gap_seconds, extra: str = "
     words = user_message.split()
     low = user_message.strip().lower()
     if len(words) <= 3:
-        hints.append("User ne chhota likha hai, tum bhi chhota (5-12 words, poora vakya) reply do.")
+        hints.append("User ne chhota likha hai: tum 15-35 words ka poora, specific reply do (rukha ek line nahi), kuch interesting jodo.")
     elif len(words) >= 25:
-        hints.append("User ne detail me likha hai, tum bhi aaram se 3-5 lines (50-80 words) me jawab do — raay, reaction, example ke saath, lecture nahi.")
+        hints.append("User ne detail me likha hai: uski specific baaton pe react karke 3-5 lines (50-90 words) me jawab do, chat jaisa.")
     prev_users = [m["content"] for m in (history or []) if m.get("role") == "user"][-3:]
     if extra:
         hints.append(extra)
@@ -1312,8 +1372,8 @@ async def guess_gender_llm(first_name: str, username: str | None):
     prompt = (f'Telegram user ka first name: "{first_name}"' + (f', username: "{username}"' if username else "") +
               ". Is naam se (Indian/South Asian naamon ka dhyaan rakhke) ye zyada tar ladka (M) hai ya ladki (F)? "
               "Agar naam unisex, nickname, brand, emoji-style ho ya samajh na aaye toh U. Sirf ek letter likho: M, F ya U.")
-    text = await call_groq([{"role": "user", "content": prompt}], model=SUMMARY_MODEL, temperature=0.0,
-                           max_tokens=220, timeout=10.0, max_attempts=2, tag="gender")
+    text = await call_llm([{"role": "user", "content": prompt}], model=SUMMARY_MODEL, temperature=0.0,
+                           max_tokens=150, timeout=10.0, max_attempts=2, tag="gender")
     if not text:
         return None  # API fail: cache mat karo, agli baar dobara try
     m = re.search(r"\b([MFU])\b", text.strip().upper())
@@ -1457,12 +1517,12 @@ async def call_external(messages, *, temperature, max_tokens, top_p):
 
 
 async def chat_with_fallback(messages, *, temperature, max_tokens, top_p):
-    """NVIDIA chat pool (sticky primary + overflow); sab fail ho toh external providers (EXT_*), warna None."""
-    text = await call_llm(messages, model=CHAT_MODEL, temperature=temperature, max_tokens=min(max_tokens, 650),
-                          timeout=30.0, top_p=top_p, tag="chat")
+    """NVIDIA chat pool (rotation); sab fail ho toh external providers (EXT_*), warna None."""
+    text = await call_llm(messages, model=CHAT_MODEL, temperature=temperature, max_tokens=max_tokens,
+                          timeout=40.0, top_p=top_p, tag="chat")
     if text:
         return text
-    text = await call_external(messages, temperature=temperature, max_tokens=min(max_tokens, 650), top_p=top_p)
+    text = await call_external(messages, temperature=temperature, max_tokens=min(max_tokens, 500), top_p=top_p)
     if text:
         logger.info("↪️ External provider use hua")
     return text
@@ -1535,7 +1595,7 @@ def canned_reply(msg: str):
 
 async def get_ai_reply(user_message: str, user_id: int, user_name: str, history: list | None = None,
                        gap_seconds=None, extra_hint: str = "", private: bool = True) -> str | None:
-    econ = budget_used(CHAT_MODEL) >= ECON_START or groq_all_dead()  # budget kam bacha: chhoti history, low reasoning
+    econ = budget_used(CHAT_MODEL) >= ECON_START or llm_down()  # budget kam bacha ya LLM down: chhoti history
     if econ or LEAN_GREETINGS:
         c = canned_reply(user_message)
         if c:
@@ -1561,16 +1621,15 @@ async def get_ai_reply(user_message: str, user_id: int, user_name: str, history:
                                 (gap_seconds is None and not history) or (gap_seconds is not None and gap_seconds > 7200))
               + f"\n[Tumhara abhi ka mood: {sneha_mood(user_id)}]"
               + build_behavior_hints(user_message, history, gap_seconds, extra_hint))
-    messages = [{"role": "system", "content": system}]
+    messages = [{"role": "system", "content": system}] + ([] if econ else fewshot_messages(user_id))
     if history:
-        messages.extend({"role": m["role"], "content": m["content"][:300]} for m in ((lambda h: h[-8:] if econ else h)(_scrub_history(history))))
+        messages.extend({"role": m["role"], "content": m["content"][:400]} for m in ((lambda h: h[-8:] if econ else h)(_scrub_history(history))))
     messages.append({"role": "user", "content": user_message})
 
-    max_tok = 700
+    max_tok = 700  # reply ~100 tokens; baaki thinking-models ke liye gunjaish (call_llm zarurat padne par khud badhata hai)
     last_reply, last_reason = None, None
     for attempt in range(2):
-        text = await chat_with_fallback(messages, temperature=0.95 if attempt == 0 else 1.05,
-                                        max_tokens=max_tok, top_p=0.95)
+        text = await chat_with_fallback(messages, temperature=0.9 if attempt == 0 else 1.0, max_tokens=max_tok, top_p=0.95)
         if not text:
             logger.warning(f"⚠️ Reply None (user {user_id}): {_last_fail['msg'] or 'wajah pata nahi'}")
             return random.choice(SCOLD_REPLIES) if explicit else None
@@ -1583,11 +1642,12 @@ async def get_ai_reply(user_message: str, user_id: int, user_name: str, history:
         logger.info(f"♻️ Reply reject ({reason}) | {reply[:70]!r}")
         fixes = {"repeat": "Pichle replies jaisi baatein dobara mat karo, alag angle lo (reaction ya topic change).",
                  "tu_form": "Tu/tum/tera bilkul nahi, sirf izzat wala 'aap' (aap kaise hain, aap kya kar rahe hain).",
-                 "overused": "Coffee, plan, music, gaane, movie, netflix ka naam bilkul mat lo."}
+                 "overused": "Coffee, plan, music, gaane, movie, netflix ka naam bilkul mat lo.",
+                 "short": "Jawab bahut chhota/rukha hai. User ki asli baat pe specific react karo, 2-3 lines me apni soch ya mazaak jodo."}
         fix = fixes.get(reason, "Bilkul naya, alag aur natural reply likho. Roman script.")
         messages = messages + [{"role": "system", "content": f"[Pichla draft reject hua ({reason}). {fix}]"}]
     # sirf 'repeat' pe purana reply bhej do, bot-like/devanagari kabhi nahi
-    soft = last_reason in ("repeat", "tu_form", "overused") and last_reply  # chhoti galti pe chup rehne se behtar reply
+    soft = last_reason in ("repeat", "tu_form", "overused", "short") and last_reply  # chhoti galti pe chup rehne se behtar reply
     if explicit:  # model ne refuse/ajeeb jawab diya toh bhi "can't help" kabhi nahi, seedha daant
         return last_reply if soft else random.choice(SCOLD_REPLIES)
     return last_reply if soft else None
@@ -1658,12 +1718,6 @@ async def is_bot_admin(context: ContextTypes.DEFAULT_TYPE, chat_id: int) -> bool
         ok = False
     chat_admin_cache[chat_id] = (now, ok)
     return ok
-
-
-def get_history(user_id: int) -> list:
-    if user_id not in conversation_memory:
-        conversation_memory[user_id] = load_conversation_history_from_db(user_id)
-    return conversation_memory[user_id]
 
 
 async def get_history_async(user_id: int) -> list:
@@ -1898,10 +1952,6 @@ async def send_sneha_reaction(update: Update):
 # ============================================================
 # COMMANDS
 # ============================================================
-def _is_direct_image(url: str) -> bool:
-    return bool(url) and bool(re.search(r"\.(jpg|jpeg|png|webp|gif)(\?.*)?$", url, re.I))
-
-
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     bot_username = context.bot.username
     user = update.effective_user
@@ -2007,7 +2057,7 @@ async def stats_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
                 f"📆 Aaj requests: {_nv_req_today}{cap}\n" + "\n".join(lines) +
                 f"\n🧩 Kaam ke hisaab se: {tags or '-'}\n♻️ Rejects: {rej}\n"
                 f"⚠️ Aakhri LLM fail: {_last_fail['msg'] or 'koi nahi'}\n"
-                f"🎛️ Mode: {'ECONOMY' if (budget_used() >= ECON_START or groq_all_dead()) else 'normal'}\n"
+                f"🎛️ Mode: {'ECONOMY' if (budget_used() >= ECON_START or llm_down()) else 'normal'}\n"
                 f"⏳ In-flight: {MAX_CONCURRENT_REQUESTS - _concurrency_semaphore._value}/{MAX_CONCURRENT_REQUESTS}\n"
                 f"👥 Chats in RAM: {len(conversation_memory)}")
         text += "\n\n" + await bw_text()
@@ -2248,7 +2298,7 @@ def _cooldown_ok(uid: int, secs: float = 12.0) -> bool:
 
 
 async def _ai_fun(prompt: str, max_tokens: int = 300):
-    text = await call_groq([{"role": "system", "content": PERSONA_MINI}, {"role": "user", "content": prompt}],
+    text = await call_llm([{"role": "system", "content": PERSONA_MINI}, {"role": "user", "content": prompt}],
                            model=CHAT_MODEL, temperature=1.0, max_tokens=max_tokens, timeout=20.0, tag="fun")
     if not text:
         return None
@@ -2550,24 +2600,6 @@ async def couple_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # ============================================================
 # VOICE (Groq Whisper)
 # ============================================================
-async def transcribe_voice(context: ContextTypes.DEFAULT_TYPE, voice) -> str | None:
-    """Voice -> text abhi available nahi (NVIDIA ASR OpenAI-style API nahi hai). None = 'type karke bhejo' wala reply jaayega."""
-    return None
-
-
-# ============================================================
-# SNEHA KI VOICE (edge-tts, free). Fail ho toh chupchap text hi rehta hai.
-# ============================================================
-_LOVE_TOKENS = {"love", "luv", "pyaar", "pyar", "miss", "babu", "jaan", "jaanu", "shona", "kiss", "hug", "sweetheart",
-                "darling", "crush", "marry", "mishti", "cutie"}
-_LOVE_PHRASES = ("love you", "miss you", "tumse pyaar", "i like you", "mujhe pasand", "tum cute", "you are cute", "tum bahut pyari")
-_SPECIAL_TOKENS = {"birthday", "bday", "janamdin", "anniversary", "congrats", "congratulations", "badhai", "mubarak",
-                   "diwali", "holi", "eid", "christmas"}
-_SPECIAL_PHRASES = ("happy birthday", "new year", "pass ho gaya", "job lag gayi")
-_GREET_PHRASES = ("good night", "good morning", "shubh ratri", "suprabhat")
-_last_voice_ts = {}
-
-
 def voice_trigger_chance(text: str, reply: str = "", incoming_voice: bool = False, private: bool = True) -> float:
     if is_explicit(text):
         return 0.0
@@ -2592,7 +2624,7 @@ async def synth_sneha_voice(reply: str) -> bytes | None:
     if not plain or len(plain) > 260:
         return None
     # Roman Hinglish ko Hindi voice galat padhti hai, isliye pehle Devanagari me likhwate hain (sirf voice ke liye)
-    deva = await call_groq(
+    deva = await call_llm(
         [{"role": "user", "content": "Is Hinglish line ko Devanagari Hindi me likho (transliterate, English words bhi Devanagari me, "
                                      "meaning aur tone same). Sirf output likho, koi explanation nahi:\n" + plain}],
         model=SUMMARY_MODEL, temperature=0.1, max_tokens=300, timeout=15.0, tag="voice-txt")
@@ -2859,12 +2891,8 @@ async def _handle_inner(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         extra_hint = ""
         # ----- Voice -----
         if is_voice:
-            heard = await transcribe_voice(context, msg.voice)
-            if not heard:
-                await safe_reply_text(update, "Voice samajh nahi aaya yaar 😪 type karke bhej do na")
-                return
-            text = heard
-            extra_hint = "User ne voice note bheja tha, upar ka message uska transcript hai."
+            await safe_reply_text(update, "Voice abhi sun nahi paati yaar 😪 type karke bhej do na")
+            return
 
         if not text:
             return
@@ -3216,93 +3244,34 @@ async def heartbeat_watcher():
             logger.error(f"heartbeat_watcher error: {e}", exc_info=e)
 
 
-async def _nv_test_model(mid: str) -> str:
-    t0 = time.time()
-    try:
-        r = await _shared_http.post(f"{NV_BASE}/chat/completions", headers=_nv_headers(0), timeout=25.0,
-                                    json={"model": mid, "messages": [{"role": "user", "content": "hi"}], "max_tokens": 20})
-        if r.status_code == 200:
-            return f"✅ {mid.split('/')[-1]}: OK ({time.time() - t0:.1f}s)"
-        return f"❌ {mid.split('/')[-1]}: [{r.status_code}] {r.text[:110]}"
-    except Exception as e:
-        return f"❌ {mid.split('/')[-1]}: {type(e).__name__} {str(e)[:100]}"
+def _fmt_probe(x: dict) -> str:
+    return (f"✅ {x['id']} ({x['dt']:.1f}s)" if x["ok"] else f"❌ {x['id']} {x['err']}")
 
 
 async def diag_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Owner: catalog ke top candidates ko LIVE test karke pool dobara banata hai. Reply na aane ka kaaran turant dikhta hai."""
     if OWNER_ID and update.effective_user.id != OWNER_ID:
         return
-    import httpx
-
-    lines = [f"🔧 Diag | NVIDIA keys {len(NVIDIA_API_KEYS)} | catalog {len(_nv.get('catalog', []))}"]
-    lines.append(f"Chat pool: {', '.join(_nv.get('chat', [])) or '-'}")
-    lines.append(f"Small: {', '.join(_nv.get('small', [])) or '-'}")
-
-    candidates = []
-    for m in (_nv.get("chat", []) + _nv.get("small", []) + _NV_DEFAULT_CHAT + _NV_DEFAULT_SMALL):
-        if m and m not in candidates:
-            candidates.append(m)
-    extra = [
-        "openai/gpt-oss-120b",
-        "openai/gpt-oss-20b",
-        "nvidia/nemotron-3.5-super-vl-120b-a12b",
-        "nvidia/nemotron-3-super-120b-a12b",
-        "nvidia/nemotron-3-nano-30b-a3b",
-        "moonshotai/kimi-k2-instruct",
-        "deepseek-ai/deepseek-v4-flash",
-        "minimaxai/minimax-m2.5",
-    ]
-    for m in extra:
-        if m not in candidates:
-            candidates.append(m)
-
-    base = os.getenv("NVIDIA_API_BASE", "https://integrate.api.nvidia.com/v1").rstrip("/")
-    key = NVIDIA_API_KEYS[0] if NVIDIA_API_KEYS else ""
-    working = []
-
-    async with httpx.AsyncClient(timeout=15.0) as hc:
-        for m in candidates[:12]:
-            try:
-                r = await hc.post(
-                    f"{base}/chat/completions",
-                    headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
-                    json={
-                        "model": m,
-                        "messages": [{"role": "user", "content": "hi"}],
-                        "max_tokens": 4,
-                        "temperature": 0.1,
-                    },
-                )
-                if r.status_code == 200:
-                    j = r.json()
-                    txt = (j.get("choices", [{}])[0].get("message", {}).get("content") or "").strip()
-                    working.append(m)
-                    lines.append(f"✅ {m} (200, {len(txt)} chars)")
-                else:
-                    lines.append(f"❌ {m} [{r.status_code}]: {r.text[:90]}")
-            except Exception as e:
-                lines.append(f"❌ {m}: {str(e)[:90]}")
-
-    lines.append(f"🗄️ DB: {'OK' if DATABASE_URL else 'NOT SET'}")
-    ext_base = os.getenv("EXT_API_BASE", "").strip()
-    ext_key = os.getenv("EXT_API_KEY", "").strip()
-    ext_model = os.getenv("EXT_API_MODEL", "").strip()
-    lines.append(f"🌐 External: {'set' if (ext_base and ext_key and ext_model) else 'set nahi'}")
-    lines.append(f"⚠️ Aakhri fail: {_last_fail.get('msg') if isinstance(_last_fail, dict) else 'koi nahi'}")
-
-    if working:
-        lines.append("\n💡 Working models:")
-        lines.append("CHAT_POOL: " + ", ".join(working[:3]))
-
-    await update.message.reply_text("\n".join(lines)[:4000])
+    msg = await update.message.reply_text("🔧 Models test ho rahe hain (15-30 sec)...")
+    for st in _nv_state.values():  # fresh nazar: purane dead/cooldown hata do
+        st["dead"] = st["cool"] = 0.0
+    results = await nv_probe_pool(force=True)
+    lines = [f"🔧 Diag | NVIDIA keys {len(NVIDIA_API_KEYS)} | catalog {len(_nv['catalog'])} models | DB {'OK' if DATABASE_URL else 'NAHI SET'}"]
+    lines += [_fmt_probe(x) for x in results] or ["(pool env NV_CHAT_MODELS se fix hai, test skip)"]
+    lines += [f"\n💬 Chat pool: {', '.join(_nv['chat']) or 'KHALI ⚠️'}", f"⚡ Small: {', '.join(_nv['small']) or '-'}"]
+    lines.append("🌐 External: " + (", ".join(f"{p['name']}={p['model']}" for p in _ext_providers) or "set nahi"))
+    lines.append(f"⚠️ Aakhri fail: {_last_fail['msg'] or 'koi nahi'}")
+    await msg.edit_text("\n".join(lines)[:4000])
 
 
-async def groq_boot_test():
-    """Start hote hi ek test call: logs me seedha dikhe ki NVIDIA chal raha hai ya nahi. (naam purana, kaam naya)"""
-    await asyncio.sleep(3)
+async def boot_test():
+    """Start pe pool banao (live probe) aur logs me ek saaf summary do."""
+    await asyncio.sleep(2)
     await nv_ensure_ready()
-    t = await call_llm([{"role": "system", "content": "Tum Sneha ho."}, {"role": "user", "content": "hi"}], model=CHAT_MODEL,
-                       max_tokens=40, timeout=25.0, tag="boot")
-    logger.info("✅ Boot test: NVIDIA chal raha hai" if t else f"❌ Boot test FAIL: {_last_fail['msg'] or 'koi model kaam nahi aaya'}")
+    if _nv["chat"]:
+        logger.info(f"✅ Boot: {len(_nv['chat'])} chat model(s) ready, {len(NVIDIA_API_KEYS)} key(s) → ~{len(_nv['chat']) * len(NVIDIA_API_KEYS) * NV_RPM} req/min capacity")
+    else:
+        logger.error(f"❌ Boot: koi chat model nahi mila! {_last_fail['msg']}")
 
 
 async def health_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -3316,55 +3285,74 @@ async def health_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                                     f"aakhri update: {((time.time() - _last_update_ts) / 60 if _last_update_ts else -1):.0f} min pehle\n\nEvents (naye pehle):\n{ev}"[:4000])
 
 
+async def compare_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Owner: /compare <message> -> pool ke har model ka Sneha-prompt pe jawab (kaun sa model best hai, khud dekho)."""
+    if update.effective_user.id != OWNER_ID:
+        return
+    text = " ".join(context.args) or "mujhe lagta hai main kuch nahi kar paunga life me"
+    await nv_ensure_ready()
+    msgs = _normalize_messages([{"role": "system", "content": SYSTEM_PROMPT}] + fewshot_messages(OWNER_ID) + [{"role": "user", "content": text}])
+
+    async def one(mid: str) -> str:
+        body = {"model": mid, "messages": msgs, "temperature": 0.9, "max_tokens": 700, "top_p": 0.95}
+        if _THINK_TOGGLE.search(mid) and mid not in _nv_no_think:
+            body["chat_template_kwargs"] = {"enable_thinking": False}
+        t0 = time.time()
+        try:
+            r = await _shared_http.post(f"{NV_BASE}/chat/completions", headers=_nv_headers(0), json=body, timeout=40.0)
+            if r.status_code != 200:
+                return f"❌ {mid.split('/')[-1]} [{r.status_code}]"
+            out = re.sub(r"<think>[\s\S]*?</think>", "", (r.json()["choices"][0]["message"].get("content") or "")).strip()
+            return f"🧠 {mid.split('/')[-1]} ({time.time() - t0:.1f}s, {len(out.split())} words)\n{out[:400] or '(khali)'}"
+        except Exception as e:
+            return f"❌ {mid.split('/')[-1]}: {type(e).__name__}"
+
+    results = await asyncio.gather(*[one(m) for m in _nv["chat"][:4]])
+    await update.message.reply_text((f"💬 \"{text}\"\n\n" + "\n\n".join(results))[:4000])
+
+
 async def models_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/models = status (sabke liye) | /models list | /models refresh | /models use <model-id>   (list/refresh/use sirf owner)"""
     uid = update.effective_user.id if update.effective_user else 0
-    args = context.args or []
-    chat_pool = _nv.get("chat", [])
-    small_pool = _nv.get("small", [])
-    catalog = _nv.get("catalog", [])
-
+    args = [a.lower() if i == 0 else a for i, a in enumerate(context.args or [])]
+    now = time.time()
     if not args:
-        await update.message.reply_text(
-            f"🧠 NVIDIA Model Status\n"
-            f"🔑 Keys: {len(clients)}\n"
-            f"📚 Catalog: {len(catalog)} models\n"
-            f"💬 Chat pool: {', '.join(chat_pool) or '-'}\n"
-            f"⚡ Small pool: {', '.join(small_pool) or '-'}\n"
-            f"📈 Aaj req: {_nv_req_today}\n"
-            f"⚠️ Last fail: {_last_fail.get('msg') or 'none'}",
-            parse_mode=None
-        )
+        rows = []
+        for m in _nv["chat"] + [x for x in _nv["small"] if x not in _nv["chat"]]:
+            sts = [_ust((k, m)) for k in range(len(NVIDIA_API_KEYS))]
+            dead = all(x["dead"] > now for x in sts)
+            cool = all(x["cool"] > now for x in sts)
+            rows.append(f"• {m} {'☠️ dead' if dead else '❄️ cooldown' if cool else '✅'} | {sum(x['req'] for x in sts)} req")
+        await update.message.reply_text(f"🧠 NVIDIA Models\n🔑 Keys: {len(NVIDIA_API_KEYS)} | 📚 Catalog: {len(_nv['catalog'])} | 📈 Aaj req: {_nv_req_today}\n"
+                                        + ("\n".join(rows) or "pool abhi khali hai (/diag chalao)") + f"\n⚠️ Last fail: {_last_fail['msg'] or 'none'}")
         return
-
     if OWNER_ID and uid != OWNER_ID:
-        await update.message.reply_text("❌ Sirf owner model change kar sakta hai.")
+        await update.message.reply_text("❌ Ye sirf owner ke liye hai.")
         return
-
-    if args[0].lower() in ("refresh", "reload"):
-        _nv["ready"] = False
-        if "nv_discover" in globals():
-            await nv_discover(force=True)
-        await update.message.reply_text(
-            f"✅ Pool refresh\n"
-            f"💬 Chat: {', '.join(_nv.get('chat', [])) or '-'}\n"
-            f"⚡ Small: {', '.join(_nv.get('small', [])) or '-'}"
-        )
-        return
-
-    target = args[0].strip()
-    if target in _nv_bad_models:
-        _nv_bad_models.discard(target)
-    if target not in _nv["chat"]:
-        _nv["chat"].insert(0, target)
-        _nv["chat"] = _nv["chat"][:max(NV_POOL_SIZE, 1)]
-
-    await update.message.reply_text(
-        f"✅ `{target}` top par set\n"
-        f"💬 Chat pool: {', '.join(_nv['chat'])}"
-    )
+    if args[0] == "list":
+        cands = sorted([i for i in _nv["catalog"] if not _NV_BLACKLIST.search(i)], key=lambda i: (-_nv_score(i), i))
+        await update.message.reply_text(("📚 Chat jaise models (score ke hisaab se):\n" + "\n".join(f"{_nv_score(i)} | {i}" for i in cands))[:4000])
+    elif args[0] in ("refresh", "reload"):
+        for st in _nv_state.values():
+            st["dead"] = st["cool"] = 0.0
+        res = await nv_probe_pool(force=True)
+        await update.message.reply_text("✅ Pool refresh\n" + "\n".join(_fmt_probe(x) for x in res)[:3000] + f"\n\n💬 Chat: {', '.join(_nv['chat']) or '-'}\n⚡ Small: {', '.join(_nv['small']) or '-'}")
+    elif args[0] == "use" and len(args) > 1:
+        target = args[1].strip()
+        x = await _nv_probe_one(target)
+        if not x["ok"]:
+            await update.message.reply_text(f"❌ {target} chal nahi raha: {x['err']}")
+            return
+        for k in range(len(NVIDIA_API_KEYS)):
+            _ust((k, target))["dead"] = 0.0
+        _nv["chat"] = ([target] + [m for m in _nv["chat"] if m != target])[:max(NV_POOL_SIZE, 1)]
+        await update.message.reply_text(f"✅ {target} ab sabse upar ({x['dt']:.1f}s)\n💬 Chat pool: {', '.join(_nv['chat'])}\n(Restart ke baad ye wapas auto-select hoga; pakka karne ke liye NV_CHAT_MODELS env me daalo)")
+    else:
+        await update.message.reply_text("Use: /models | /models list | /models refresh | /models use <model-id>")
 
 
 async def main() -> None:
+    logger.info(f"🚀 Sneha start | NVIDIA keys {len(NVIDIA_API_KEYS)} | pool size {NV_POOL_SIZE} | rpm/model {NV_RPM} | user cap {USER_DAILY_CAP}/din | group chance {GROUP_REPLY_CHANCE}")
     await adb(init_db)
     if DATABASE_URL:
         prev = await adb(get_heartbeat_db)
@@ -3376,7 +3364,7 @@ async def main() -> None:
             await adb(log_event_db, "boot", "pehli baar")
     tasks = [asyncio.create_task(daily_reset_watcher()), asyncio.create_task(idle_memory_flush_watcher()),
              asyncio.create_task(stats_flush_watcher()), asyncio.create_task(heartbeat_watcher()),
-             asyncio.create_task(groq_boot_test())]
+             asyncio.create_task(boot_test())]
 
     application = (Application.builder().token(BOT_TOKEN)
                    .read_timeout(30).write_timeout(30).connect_timeout(30).pool_timeout(30)
@@ -3388,7 +3376,7 @@ async def main() -> None:
                      ("syncgroup", syncgroup_command), ("broadcast", broadcast_command),
                      ("broadcaststats", broadcast_stats_command), ("broadcastgc", broadcastgc_command),
                      ("roast", roast_command), ("shayari", shayari_command), ("joke", joke_command),
-                     ("truth", truth_command), ("dare", dare_command), ("ship", ship_command), ("voice", voice_command), ("bw", bw_command), ("health", health_command), ("diag", diag_command), ("models", models_command), ("gender", gender_command), ("kiss", kiss_command), ("slap", slap_command),
+                     ("truth", truth_command), ("dare", dare_command), ("ship", ship_command), ("voice", voice_command), ("bw", bw_command), ("health", health_command), ("diag", diag_command), ("compare", compare_command), ("models", models_command), ("gender", gender_command), ("kiss", kiss_command), ("slap", slap_command),
                      ("hug", hug_command), ("pat", pat_command), ("crush", crush_command),
                      ("profile", profile_command), ("level", profile_command), ("chatters", chatters_command), ("couple", couple_command),
                      ("wordseek", wordseek_help), ("new", wordseek_new), ("new4", wordseek_new4),
