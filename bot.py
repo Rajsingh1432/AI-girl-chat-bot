@@ -57,8 +57,9 @@ DATABASE_URL = os.getenv("DATABASE_URL")
 CHAT_MODEL = "nv-chat"
 SUMMARY_MODEL = "nv-small"
 
-# Group me bina mention ke (bot admin ho tab) kitne % messages ka reply de. 1.0 = sabka (purana behaviour)
-GROUP_REPLY_CHANCE = float(os.getenv("GROUP_REPLY_CHANCE", "1.0"))
+# Group me bina mention ke (bot admin ho tab) kitne % messages ka reply de. Mention/@sneha/reply pe HAMESHA jawab milega.
+# 0.35 = bina-mention messages pe kabhi-kabhi chime-in (Baka Bot style): spam nahi, quota bachta hai, group alive lagta hai.
+GROUP_REPLY_CHANCE = float(os.getenv("GROUP_REPLY_CHANCE", "0.35"))
 # Kaafi din baad gayab user ko DM me yaad dilana (Nova jaisa "VPS ka kya hua?")
 PROACTIVE_CHECKINS = os.getenv("PROACTIVE_CHECKINS", "1") == "1"
 WELCOME_IMAGE_URL = os.getenv("WELCOME_IMAGE_URL", "https://ibb.co/7H2zgCT")
@@ -144,11 +145,11 @@ _nv_discover_lock = asyncio.Lock()
 _NV_SCORE = [  # (regex, score) - upar wale zyada achhe
     (r"llama-3\.3-70b|llama-3\.1-70b|llama-4|maverick|405b", 90), (r"gpt-oss-120b", 88), (r"qwen3|qwen2\.5-72b|qwen.*(72b|235b|397b)", 86),
     (r"mistral-(large|medium|small|nemo)|mixtral-8x22b", 82), (r"deepseek", 80), (r"kimi|glm|minimax", 78),
-    (r"nemotron.*(super|ultra|70b|120b|49b)", 74), (r"laguna", 72), (r"gpt-oss-20b", 70), (r"gemma", 60), (r"nemotron", 55), (r"phi", 40),
+    (r"nemotron.*(super|ultra|70b|120b|49b)", 74), (r"laguna", 55), (r"gpt-oss-20b", 70), (r"gemma", 60), (r"nemotron", 55), (r"phi", 40),
 ]
 _NV_SMALL_HINT = re.compile(r"(\b|[-_])(1b|3b|4b|7b|8b|9b|nano|mini|small|flash|lite)(\b|[-_])", re.I)
-_NV_BLACKLIST = re.compile(r"(embed|rerank|reward|guard|safety|parse|vila|clip|retriev|riva|fugatto|diffusion|flux|cosmos|whisper|asr|tts|ocr|coder|math|translate|calibration|nv-|segment|detect)", re.I)
-NV_PROBE_MAX = int(os.getenv("NV_PROBE_MAX", "24"))  # boot pe max itne candidates test honge (kai models NVIDIA ne hata diye hain, 410 Gone)
+_NV_BLACKLIST = re.compile(r"(embed|rerank|reward|guard|safety|parse|vila|clip|retriev|riva|fugatto|diffusion|flux|cosmos|whisper|asr|tts|ocr|coder|math|translate|calibration|nv-|segment|detect|decider|pii|decision)", re.I)
+NV_PROBE_MAX = int(os.getenv("NV_PROBE_MAX", "16"))  # boot pe max itne candidates test honge (kai models NVIDIA ne hata diye hain, 410 Gone)
 NV_POOL_TTL = int(os.getenv("NV_POOL_TTL", "21600"))   # chuna hua pool itni der (sec) DB me yaad rahe: restart pe dobara probe nahi
 _THINK_TOGGLE = re.compile(r"(nemotron|qwen3|deepseek|glm|granite|laguna)", re.I)  # in pe enable_thinking=False bhejte hain (400 aaye toh auto band)
 
@@ -272,8 +273,11 @@ async def nv_probe_pool(force: bool = False) -> list:
             for x in results:
                 logger.info(f"🧪 probe {x['id']}: " + (f"✅ {x['dt']:.1f}s | {x['text'][:50]!r}" if x["ok"] else f"❌ {x['err']}"))
             good.sort(key=lambda x: (-_nv_score(x["id"]), x["dt"]))
-            chat = [x["id"] for x in good[:NV_POOL_SIZE]]
-            small_c = sorted([x for x in good if _NV_SMALL_HINT.search(x["id"])], key=lambda x: x["dt"]) or sorted(good, key=lambda x: x["dt"])
+            # CHAT pool me sirf strong models (score 70+): chhote 30b/8b models chat me ghisi-piti/ajeeb replies dete hain,
+            # wo sirf background kaam (summary/gender/voice-translit) ke liye hain.
+            strong = [x["id"] for x in good if _nv_score(x["id"]) >= 70]
+            chat = strong[:NV_POOL_SIZE] or [good[0]["id"]]  # strong koi nahi bacha toh best-of-rest (dumb reply > silence)
+            small_c = sorted([x for x in good if x["id"] not in chat], key=lambda x: x["dt"]) or sorted(good, key=lambda x: x["dt"])
             small = [env_small] if env_small else [x["id"] for x in small_c[:1]]
             if not chat:
                 _last_fail["msg"] = "catalog ke koi bhi candidate model ne jawab nahi diya (sab gone/403/khali?)"
@@ -530,16 +534,26 @@ CHAT_PREMIUM_EMOJIS = {
     "🤩": "6075359633944352264",
     "😊": "5348497377567206779",
     "👑": "6156698214222272110",
+    # Har jagah premium emojis: ye IDs welcome/admin/dance messages me already chal rahe hain (proven), ab chat me bhi
+    "✨": "6143155267509948558",
+    "🎉": "5801018335919347111",
+    "🌸": "6332617871348210023",
+    "😘": "6318642082126763758",
+    "🥹": "5371007876691138460",
+    "😡": "5372811453717813644",
+    "☺️": "5427161992811004191",
+    "💃": "5161221487608201804",
 }
 # Prompt me sirf wahi emojis jo premium map me hain (pehle ✅🍼⚡💬 bol deta tha jo hamesha delete ho jaate the)
 PROMPT_EMOJIS = [e for e in CHAT_PREMIUM_EMOJIS if e != "👑"]
 
 _EMOJI_FALLBACK_MAP = {
-    "😀": "😊", "😃": "😊", "😄": "😊", "😁": "😊", "🙂": "😊", "☺": "😊",
-    "😍": "🥰", "😘": "🥰", "💕": "❤️", "💖": "❤️", "💗": "❤️", "💓": "❤️", "💞": "❤️",
-    "😢": "😪", "😭": "😪", "🥺": "😪",
-    "😏": "🤥", "😜": "🤥", "😉": "🤥", "😂": "🤥", "🤣": "🤥", "🤔": "🤥", "😎": "🤥",
-    "🙌": "🙏", "🤲": "🙏", "💤": "😴", "😮": "😦", "😲": "😦", "😳": "😦",
+    "😀": "😊", "😃": "😊", "😄": "😊", "😁": "😊", "🙂": "😊", "☺": "😊", "😅": "😊", "😇": "😊",
+    "😍": "🥰", "😘": "🥰", "💕": "❤️", "💖": "❤️", "💗": "❤️", "💓": "❤️", "💞": "❤️", "💋": "😘", "😚": "😘", "😗": "😘",
+    "😢": "😪", "😭": "😪", "🥺": "🥹", "😩": "😪", "😫": "😪", "😥": "😪",
+    "😏": "🤥", "😜": "🤥", "😉": "🤥", "😂": "🤥", "🤣": "🤥", "🤔": "🤥", "😎": "🤥", "🤭": "🤥",
+    "🙌": "🙏", "🤲": "🙏", "💤": "😴", "😮": "😦", "😲": "😦", "😳": "😦", "🙄": "😦", "🫢": "😦",
+    "🥳": "🎉", "🎊": "🎉", "🌹": "🌸", "🌻": "🌸", "🌺": "🌸", "😤": "😡", "😠": "😡",
 }
 _SINGLE_EMOJI = re.compile("[\U0001F300-\U0001FAFF\u2600-\u27BF\U0001F1E6-\U0001F1FF\u2B50\u2B55][\uFE0F]?")
 _ALLOWED_NORM = {k.replace("\uFE0F", ""): k for k in CHAT_PREMIUM_EMOJIS}
@@ -859,9 +873,11 @@ def init_db():
             "CREATE TABLE IF NOT EXISTS bot_events (id BIGSERIAL PRIMARY KEY, ts DOUBLE PRECISION, kind TEXT, info TEXT)",
             "CREATE TABLE IF NOT EXISTS user_stats (user_id BIGINT PRIMARY KEY, msgs INTEGER DEFAULT 0, streak INTEGER DEFAULT 0, best INTEGER DEFAULT 0, last_day TEXT)",
             "CREATE TABLE IF NOT EXISTS group_activity (chat_id BIGINT, user_id BIGINT, name TEXT, total INTEGER DEFAULT 0, today INTEGER DEFAULT 0, day TEXT, last_seen DOUBLE PRECISION, PRIMARY KEY (chat_id, user_id))",
+            "CREATE TABLE IF NOT EXISTS economy (user_id BIGINT PRIMARY KEY, coins BIGINT DEFAULT 500, last_daily TEXT DEFAULT '', daily_streak INTEGER DEFAULT 0, last_rob DOUBLE PRECISION DEFAULT 0, robs_won INTEGER DEFAULT 0, robs_lost INTEGER DEFAULT 0, total_earned BIGINT DEFAULT 0, updated_at REAL)",
         ]
         for s in stmts:
             db_exec(s)
+        db_exec("ALTER TABLE economy ADD COLUMN IF NOT EXISTS name TEXT")   # purane economy table me naam ka column
         if os.path.exists("stickers.json"):
             try:
                 with open("stickers.json", "r", encoding="utf-8") as f:
@@ -1048,6 +1064,38 @@ def save_stats_db(user_id: int, st: dict):
                 (user_id, st["msgs"], st["streak"], st["best"], st["last_day"]))
     except Exception as e:
         logger.warning(f"save_stats fail: {e}")
+
+
+# ---------- Economy (coins / daily / rob / slots) ----------
+def load_econ_db(user_id: int):
+    try:
+        row = db_exec("SELECT coins, last_daily, daily_streak, last_rob, robs_won, robs_lost, total_earned, name FROM economy WHERE user_id=%s",
+                      (user_id,), "one")
+        return {"coins": row[0], "last_daily": row[1] or "", "daily_streak": row[2], "last_rob": row[3] or 0.0,
+                "robs_won": row[4], "robs_lost": row[5], "total_earned": row[6] or 0, "name": row[7] or ""} if row else None
+    except Exception as e:
+        logger.warning(f"load_econ fail: {e}")
+        return None
+
+
+def save_econ_db(user_id: int, e: dict):
+    try:
+        db_exec("INSERT INTO economy (user_id, coins, last_daily, daily_streak, last_rob, robs_won, robs_lost, total_earned, name, updated_at) "
+                "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT (user_id) DO UPDATE SET coins=EXCLUDED.coins, last_daily=EXCLUDED.last_daily, "
+                "daily_streak=EXCLUDED.daily_streak, last_rob=EXCLUDED.last_rob, robs_won=EXCLUDED.robs_won, robs_lost=EXCLUDED.robs_lost, "
+                "total_earned=EXCLUDED.total_earned, name=EXCLUDED.name, updated_at=EXCLUDED.updated_at",
+                (user_id, e["coins"], e["last_daily"], e["daily_streak"], e["last_rob"], e["robs_won"], e["robs_lost"],
+                 e["total_earned"], e.get("name") or "", time.time()))
+    except Exception as e:
+        logger.warning(f"save_econ fail: {e}")
+
+
+def get_rich_db(limit: int = 8):
+    try:
+        return db_exec("SELECT user_id, coins, COALESCE(name, '') FROM economy WHERE coins > 0 ORDER BY coins DESC LIMIT %s", (limit,), "all") or []
+    except Exception as e:
+        logger.warning(f"rich fail: {e}")
+        return []
 
 
 def flush_group_activity_db(items: list, day: str):
@@ -1599,7 +1647,7 @@ def canned_reply(msg: str):
 
 
 async def get_ai_reply(user_message: str, user_id: int, user_name: str, history: list | None = None,
-                       gap_seconds=None, extra_hint: str = "", private: bool = True) -> str | None:
+                       gap_seconds=None, extra_hint: str = "", private: bool = True, group_chatter: str = "") -> str | None:
     econ = budget_used(CHAT_MODEL) >= ECON_START or llm_down()  # budget kam bacha ya LLM down: chhoti history
     if econ or LEAN_GREETINGS:
         c = canned_reply(user_message)
@@ -1625,7 +1673,10 @@ async def get_ai_reply(user_message: str, user_id: int, user_name: str, history:
               + memory_ask_hint(user_id, db_summary, user_message, history, private,
                                 (gap_seconds is None and not history) or (gap_seconds is not None and gap_seconds > 7200))
               + f"\n[Tumhara abhi ka mood: {sneha_mood(user_id)}]"
-              + build_behavior_hints(user_message, history, gap_seconds, extra_hint))
+              + build_behavior_hints(user_message, history, gap_seconds, extra_hint)
+              + (f"\n[GROUP KA AAJ KA MAHAUL (doosre members ki pichli baatein): {group_chatter}\n"
+                 "Ye sab tumhare saamne chal raha hai; jisne tumhe ping kiya usse jawab do, aur doosre ki baat pe bolna pade "
+                 "toh unka naam leke natural react karo]" if group_chatter else ""))
     messages = [{"role": "system", "content": system}] + ([] if econ else fewshot_messages(user_id))
     if history:
         messages.extend({"role": m["role"], "content": m["content"][:400]} for m in ((lambda h: h[-8:] if econ else h)(_scrub_history(history))))
@@ -2005,14 +2056,20 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         "/truth /dare, game\n"
         "/kiss /slap /hug /pat, GIF ke saath (reply ya @naam)\n"
         "/crush @naam, aaj ka crush level\n"
-        "/profile, Sneha ke saath aapka dosti level aur streak (kisi ke message pe reply karke unka bhi)\n"
+        "/daily, roz ka coin bonus (streak jitna badhega, bonus utna badhega)\n"
+        "/rob @naam, kisi ke coins churao (pakde gaye toh jurmana dena padega)\n"
+        "/slots 50, coins ka casino (triple = 6x jeet)\n"
+        "/coins, apna wallet (reply karke kisi aur ka bhi)\n"
+        "/rich, sabse ameer members ki list\n"
+        "/profile, dosti level aur streak (kisi ke message pe reply karke unka bhi)\n"
         "/chatters, group ke top chatters\n"
         "/couple, aaj ka couple (group me)\n"
         "/new, WordSeek game (/wordseek help ke liye)\n"
         "/memory, main tumhare baare me kya jaanti hoon\n"
         "/gender ladka ya ladki, agar main galat samjhun toh sudhar do\n"
         "/forget, meri memory se tumhara data delete\n"
-        "Voice note bhi bhej sakte ho, sun leti hoon 🎧\nKabhi kabhi pyaar se main bhi voice bhejti hoon 🥰")
+        "Group me main baat-cheet ke beech me bhi ghus jaati hoon 😊 aur @mention karo toh turant reply 🥰\n"
+        "Voice note bhi bhej sakte ho, sun leti hoon 🎧\nKabhi kabhi pyaar se main bhi voice bhejti hoon")
 
 
 async def ping_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -2503,12 +2560,18 @@ async def get_stats(uid: int) -> dict:
     return st
 
 
-async def bump_stats(uid: int, private: bool) -> list:
+async def bump_stats(uid: int, private: bool, name: str = "") -> list:
     """Sneha se ek interaction gina, level-up / streak milestone ke cute notes wapas karta hai."""
     st = await get_stats(uid)
     old_lvl = level_info(st["msgs"])[0]
     st["msgs"] += 1
     notes = []
+    # economy: baat karne pe bhi coins milte hain (ECON_PASSIVE_PER_REPLY)
+    try:
+        await get_econ(uid, name)
+        add_coins(uid, ECON_PASSIVE_PER_REPLY, earned=True)
+    except Exception:
+        pass
     n = datetime.now(IST)
     today, yday = n.strftime("%Y%m%d"), (n - timedelta(days=1)).strftime("%Y%m%d")
     if st["last_day"] != today:
@@ -2516,10 +2579,12 @@ async def bump_stats(uid: int, private: bool) -> list:
         st["best"] = max(st["best"], st["streak"])
         st["last_day"] = today
         if private and st["streak"] in STREAK_MILESTONES:
+            add_coins(uid, 100, earned=True)
             notes.append(random.choice([f"🔥 aap lagatar {st['streak']} din se mujhse baat kar rahe hain, ab toh aadat si ho gayi hai 😊",
                                         f"{st['streak']} din ka streak ho gaya aapka 🔥 mujhe bhi accha lagta hai aapse baat karna"]))
     new_lvl, name, _, _ = level_info(st["msgs"])
     if new_lvl > old_lvl:
+        add_coins(uid, 50, earned=True)
         notes.append(random.choice([f"waise ek baat bataun? baat karte karte hum ab '{name}' wale ban gaye hain 🥰",
                                     f"level up! 🎉 aapke aur mere beech ab '{name}' wali dosti ho gayi hai"]))
     st["dirty"] = True
@@ -2539,6 +2604,9 @@ async def stats_flush_watcher():
             for uid, st in [(u, dict(x)) for u, x in _stats.items() if x.get("dirty")]:
                 _stats[uid]["dirty"] = False
                 await adb(save_stats_db, uid, st)
+            for uid, e in [(u, dict(x)) for u, x in _econ.items() if x.get("dirty")]:
+                _econ[uid]["dirty"] = False
+                await adb(save_econ_db, uid, e)
             if _ga_buf:
                 items = [(c, u, v[0], v[1]) for (c, u), v in _ga_buf.items()]
                 _ga_buf.clear()
@@ -2557,11 +2625,13 @@ async def profile_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     tid, tname, is_bot = resolve_target(update, context)
     uid, name = (tid, tname) if tid and not is_bot else (me.id, me.first_name or "Aap")
     st = await get_stats(uid)
+    econ = await get_econ(uid, name) if uid != context.bot.id else None
     idx, lname, need, frac = level_info(st["msgs"])
     bar = "█" * int(frac * 10) + "░" * (10 - int(frac * 10))
     nxt = f"\n🎯 Agle level me {need} messages baaki" if need else "\n👑 Sabse upar wala level, wah!"
-    await safe_reply_text(update, f"👤 <b>{html.escape(name)}</b> ki Sneha ke saath dosti\n\n💖 Level {idx + 1}: <b>{lname}</b>\n{bar}\n"
-                                  f"💬 Messages: {st['msgs']}{nxt}\n🔥 Streak: {st['streak']} din (best {st['best']})", parse_mode="HTML")
+    coins_line = f"\n✨ Coins: {_fmt_coins(econ['coins'])}" if econ else ""
+    await safe_reply_text(update, f"👤 <b>{html.escape(name)}</b> ki Sneha ke saath dosti\n\n❤️ Level {idx + 1}: <b>{lname}</b>\n{bar}\n"
+                                  f"💬 Messages: {st['msgs']}{coins_line}{nxt}\n🔥 Streak: {st['streak']} din (best {st['best']})", parse_mode="HTML")
 
 
 async def chatters_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -2600,6 +2670,184 @@ async def couple_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     (a_id, a_name), (b_id, b_name) = _couple_cache[key]
     await safe_reply_text(update, f"💞 <b>Aaj ka couple</b>\n\n{_mention(a_id, a_name)} ❤️ {_mention(b_id, b_name)}\n\n{random.choice(COUPLE_LINES)}",
                           parse_mode="HTML")
+
+
+# ============================================================
+# ECONOMY: coins / daily / rob / slots  (Baka-style, DB-connected)
+# ============================================================
+ECON_START_COINS = int(os.getenv("ECON_START_COINS", "500"))
+ECON_DAILY_BASE = int(os.getenv("ECON_DAILY_BASE", "250"))
+ECON_ROB_COOLDOWN = int(os.getenv("ECON_ROB_COOLDOWN", "1800"))   # 30 min
+ECON_PASSIVE_PER_REPLY = int(os.getenv("ECON_PASSIVE_PER_REPLY", "2"))
+
+_econ = {}   # uid -> {"coins","last_daily","daily_streak","last_rob","robs_won","robs_lost","total_earned","name","dirty","seen"}
+
+
+def _fmt_coins(n) -> str:
+    return f"{int(max(0, n)):,}"
+
+
+async def get_econ(uid: int, name: str = "") -> dict:
+    e = _econ.get(uid)
+    if e is None:
+        row = await adb(load_econ_db, uid) if DATABASE_URL else None
+        e = {"coins": ECON_START_COINS, "last_daily": "", "daily_streak": 0, "last_rob": 0.0,
+             "robs_won": 0, "robs_lost": 0, "total_earned": 0}
+        if row:
+            e.update(row)
+        _econ[uid] = e
+    if name:
+        e["name"] = name[:40]
+    e["seen"] = time.time()
+    return e
+
+
+def add_coins(uid: int, delta: int, earned: bool = False):
+    e = _econ.get(uid)
+    if not e:
+        return
+    e["coins"] = max(0, int(e["coins"]) + int(delta))
+    if delta > 0 and earned:
+        e["total_earned"] = int(e["total_earned"]) + int(delta)
+    e["dirty"] = True
+    e["seen"] = time.time()
+
+
+async def coins_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    me = update.effective_user
+    tid, tname, is_bot = resolve_target(update, context)
+    uid, name = (tid, tname) if tid and not is_bot else (me.id, me.first_name or "Dost")
+    if uid == context.bot.id:
+        await update.message.reply_text("Mere bag me sirf tumhari baatein hoti hain, coins nahi 😪")
+        return
+    e = await get_econ(uid, name)
+    who = " (unke)" if uid != me.id else ""
+    await safe_reply_text(update,
+                          f"👑 <b>{html.escape(e.get('name') or name or 'Dost')}</b> ka wallet{who}\n\n"
+                          f"✨ Coins: <b>{_fmt_coins(e['coins'])}</b>\n"
+                          f"🔥 Daily streak: {e['daily_streak']} din\n"
+                          f"🤥 Rob record: {e['robs_won']} safal, {e['robs_lost']} pakde gaye\n\n"
+                          f"✨ Roz /daily lo, baat karte raho aur /slots bhi try kar lo 😊", parse_mode="HTML")
+
+
+async def daily_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    uid = update.effective_user.id
+    name = update.effective_user.first_name or "Dost"
+    e = await get_econ(uid, name)
+    now_ist = datetime.now(IST)
+    today, yday = now_ist.strftime("%Y%m%d"), (now_ist - timedelta(days=1)).strftime("%Y%m%d")
+    if e["last_daily"] == today:
+        await safe_reply_text(update, "😴 Aaj ka bonus le liya hai, greedy! 😡 Kal phir aana, pakka wala promise 😊")
+        return
+    streak = (int(e["daily_streak"]) + 1) if e["last_daily"] == yday else 1
+    amt = ECON_DAILY_BASE + min(streak - 1, 10) * 30   # streak badhne pe bonus badhta hai (max ~550)
+    e["last_daily"], e["daily_streak"] = today, streak
+    add_coins(uid, amt, earned=True)
+    await safe_reply_text(update,
+                          f"🎉 {html.escape(name)} ko aaj ke <b>{amt}</b> coins mil gaye ✨\n"
+                          f"🔥 Streak: {streak} din" + (f" — kal {amt + 30} milenge 😊" if streak <= 10 else " — streak bonus full 👑") + "\n"
+                          f"✨ Bag me ab {_fmt_coins(e['coins'])} coins hain", parse_mode="HTML")
+
+
+async def rob_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    me = update.effective_user
+    tid, tname, is_bot = resolve_target(update, context)
+    if not tid or is_bot:
+        await update.message.reply_text("Aise use karo: /rob @naam (ya kisi ke message pe reply karke /rob)")
+        return
+    if tid == me.id:
+        await update.message.reply_text("Khud ko hi rob kar lega? 😂 Apna hi paisa udna fir bhi maza nahi aayega 🤥")
+        return
+    if tid == context.bot.id:
+        await update.message.reply_text("Mere coins chhuroge? 😡 Meri khirki me sab dikh jaata hai, kal se baat nahi! 😪")
+        return
+    robber = await get_econ(me.id, me.first_name or "Dost")
+    now = time.time()
+    left = ECON_ROB_COOLDOWN - (now - float(robber.get("last_rob") or 0))
+    if left > 0:
+        await safe_reply_text(update, f"😴 Itni jaldi kya hai? {int(left // 60) + 1} min baad try karo, waise bhi police dekh rahi hai 😪")
+        return
+    target = await get_econ(tid, tname or "Dost")
+    if int(target["coins"]) < 50:
+        await safe_reply_text(update, f"🤥 {html.escape(tname or 'Dost')} ke bag me toh sirf {_fmt_coins(target['coins'])} coins hain, "
+                                      f"chori ke laayak kuch nahi 😪 kisi ameer ko dekho")
+        return
+    robber["last_rob"], robber["dirty"] = now, True
+    if random.random() < 0.40:
+        loot = max(20, min(random.randint(15, 35) * int(target["coins"]) // 100, 800))
+        add_coins(me.id, loot)
+        add_coins(tid, -loot)
+        robber["robs_won"] = int(robber["robs_won"]) + 1
+        await safe_reply_text(update,
+                              f"🤥 {_mention(me.id, me.first_name)} ne {_mention(tid, tname)} ko dhokha de diya!\n\n"
+                              f"🔥 {_fmt_coins(loot)} coins chori ho gaye, ab tak ka record: {robber['robs_won']} safal choriyan ✨\n"
+                              f"✨ Bag me ab {_fmt_coins(robber['coins'])} coins hain", parse_mode="HTML")
+    else:
+        fine = random.randint(100, 250)
+        add_coins(me.id, -fine)
+        add_coins(tid, fine)
+        robber["robs_lost"] = int(robber["robs_lost"]) + 1
+        await safe_reply_text(update,
+                              f"😡 Pakde gaye! {html.escape(tname or 'Dost')} ne tumhe rang-e-haathon pakad liya 😪\n\n"
+                              f"🤥 {_fmt_coins(fine)} coins jurmana, bag me ab {_fmt_coins(robber['coins'])} bache\n"
+                              f"😊 {_fmt_coins(target['coins'])} coins ke saath wo hass raha hai", parse_mode="HTML")
+
+
+_SLOT_REELS = ["❤️", "🔥", "😊", "😪", "😴", "🎉", "👑"]  # 7 reels: EV ~0.87 (coin sink), triple 👑 jackpot 10x
+
+
+async def slots_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    uid = update.effective_user.id
+    if not _cooldown_ok(uid, 8):
+        return
+    try:
+        bet = int(re.sub(r"[^\d]", "", " ".join(context.args or "")) or 0)
+    except ValueError:
+        bet = 0
+    if bet < 10 or bet > 1000:
+        await update.message.reply_text("Aise khelo: /slots 50  (10 se 1000 coins ke beech)")
+        return
+    e = await get_econ(uid, update.effective_user.first_name or "Dost")
+    if int(e["coins"]) < bet:
+        await safe_reply_text(update, f"😪 Bag me sirf {_fmt_coins(e['coins'])} coins hain, itne me kaise lagega? "
+                                      f"Pehle /daily le lo ya baat karte raho 😊")
+        return
+    add_coins(uid, -bet)
+    roll = [random.choice(_SLOT_REELS) for _ in range(3)]
+    win, line = 0, ""
+    if roll[0] == roll[1] == roll[2]:
+        win = bet * (10 if roll[0] == "👑" else 6)
+        line = ("👑👑👑 JACKPOT! Ekdum rare, kya baat hai 🤩" if roll[0] == "👑" else "🎉 TRIPLE! Teen same! 🤩 kya baat hai")
+    elif roll[0] == roll[1] or roll[1] == roll[2] or roll[0] == roll[2]:
+        win, line = bet * 2, "😊 Do same, thoda sa profit ✨"
+    else:
+        line = random.choice(["😪 galat! paisa gaya, dil mat todo", "🤥 aaj luck nahi hai, kal try karna",
+                              "😦 arey! itni kharab hand, bhagwan sab dekhta hai"])
+    if win:
+        add_coins(uid, win, earned=True)
+    res = f"👑 Jeet gaye! {_fmt_coins(win)} coins tumhare ({win // bet}x) ✨" if win else ""
+    await safe_reply_text(update,
+                          f"✨ {'  '.join(roll)} ✨\n\n{line}\n"
+                          + (f"{res}\n" if res else "")
+                          + f"🤥 Bag me ab {_fmt_coins(e['coins'])} coins bache", parse_mode="HTML")
+
+
+async def rich_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not DATABASE_URL:
+        await update.message.reply_text("Coins ki list ke liye database chahiye, abhi set nahi hai 😪")
+        return
+    rows = await adb(get_rich_db, 8)
+    rows = [(uid, _econ[uid]["coins"] if uid in _econ and int(_econ[uid]["coins"]) > int(c) else int(c), nm) for uid, c, nm in rows]
+    if not rows:
+        await update.message.reply_text("Abhi koi ameer nahi hai, coins kamao pehle 😊")
+        return
+    medals = ["👑", "🔥", "✨"] + [f"{i}." for i in range(4, 9)]
+    lines = []
+    for i, (uid, c, nm) in enumerate(rows):
+        nm = _econ.get(uid, {}).get("name") or nm or "Dost"
+        lines.append(f"{medals[i]} {_mention(uid, nm)} — {_fmt_coins(c)}")
+    await safe_reply_text(update, "👑 <b>Sabse ameer log</b>\n\n" + "\n".join(lines) +
+                                  "\n\n🤥 List me aana hai? /daily lo, rob karo, baat karte raho 😊", parse_mode="HTML")
 
 
 # ============================================================
@@ -2745,6 +2993,46 @@ def analyze_mentions(update: Update, context, text: str):
     return mentioned, other, reply_to_bot
 
 
+_group_recent = defaultdict(list)   # chat_id -> [(uid, naam, text, ts)] group ki aakhri 8 baatein (in-memory)
+_group_chime = {}       # chat_id -> [ts] pichle 5 min ke "beech me ghusne" wale replies (spam guard)
+_group_last_random = {}  # chat_id -> ts aakhri random group message (spontaneous chatter ka cooldown)
+
+# In baaton pe Sneha group ki baat-cheet me beech se ghus jati hai (reply-chain, bina tag)
+_INTEREST_WORDS = re.compile(
+    r"(?i)(kalesh|drama|fight|ladki|ladka|pyaar|pyar|crush|shaadi|breakup|\bex\b|\bgf\b|\bbf\b|party|ghar\s?wale|paisa|salary|"
+    r"exam|result|match|cricket|gaana|gana|movie|series|raat|meme|bakchodi|mazak|majak|haha|hehe|lmao|lol|wtf|hassi|hasee|"
+    r"roast|birthday|bday|sach\s?me|seriously|yaar|mazaak|kamina|chappal|school|college|teacher|love)")
+_INTEREST_Q = re.compile(r"(?i)\b(kya|kaise|kab|kaun|kyun|kyu|kahan|kitna|kitne|batao|bata|kaisa|kaisi)\b")
+
+
+def _looks_interesting(text: str) -> bool:
+    if not text:
+        return False
+    if len(text) >= 60 or "?" in text or _INTEREST_Q.search(text):
+        return True
+    return bool(_INTEREST_WORDS.search(text))
+
+
+def _chime_ok(chat_id: int, limit: int = 3, window: int = 300) -> bool:
+    """Doosron ki baat me ghusna sirf 3 baar / 5 min per group, warna group ke saare replies Sneha ka ho jaate hain."""
+    now = time.time()
+    lst = [t for t in _group_chime.get(chat_id, []) if now - t < window]
+    if len(lst) >= limit:
+        _group_chime[chat_id] = lst
+        return False
+    lst.append(now)
+    _group_chime[chat_id] = lst
+    return True
+
+
+def _group_chatter(chat_id: int, exclude_uid: int) -> str:
+    """Doosre members ki pichli baatein (current user ke alawa) — Sneha ko group ka mood pata rahe."""
+    items = [x for x in _group_recent.get(chat_id, []) if x[0] != exclude_uid][-6:]
+    if not items:
+        return ""
+    return " | ".join(f"{n}: {t}" for _, n, t in items)[:1200]
+
+
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     global _last_update_ts, _updates_total
     _last_update_ts = time.time()
@@ -2844,6 +3132,9 @@ async def _handle_inner(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
     if is_group and text and not text.startswith("/"):
         record_group_activity(chat.id, user_id, user.first_name or user.username or "User")
+        buf = _group_recent[chat.id]   # group ka mood yaad rakho (aakhri 8 baatein)
+        buf.append((user_id, user.first_name or user.username or "User", text[:200], time.time()))
+        del buf[:-8]
 
     mentioned, other_mentions, reply_to_bot = analyze_mentions(update, context, text)
     called_by_name = bool(re.search(r"\bsneha\b", text, re.I))
@@ -2851,8 +3142,6 @@ async def _handle_inner(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     is_standalone = not (msg.reply_to_message or mentioned or msg.forward_origin)
 
     if is_group:
-        if other_mentions and not addressed:
-            return
         if not await is_bot_admin(context, chat.id):
             if addressed:
                 now_ts = time.time()
@@ -2866,15 +3155,25 @@ async def _handle_inner(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
                         '<i>Admin banao aur magic dekho!</i> <tg-emoji emoji-id="6143155267509948558">✨</tg-emoji>',
                         parse_mode="HTML")
             return
-        if is_standalone:
+        if addressed:
+            # @bot / reply-to-Sneha / "sneha" naam: turant reply (Throttle bas Telegram flood cap tak)
+            if chat_send_count(chat.id) >= 16:
+                return
+        elif is_standalone:
+            # kisi ko reply nahi, tag nahi: random chime-in (pahle jaisa)
             if random.random() > GROUP_REPLY_CHANCE * group_throttle():
                 return
             if chat_send_count(chat.id) >= 10:  # Telegram: group me ~20 msg/min hi; bina mention wale replies yahin rok do
                 return
-        elif not addressed:
-            return
-        elif chat_send_count(chat.id) >= 16:
-            return
+        else:
+            # doosre logon ki baat-cheet (reply-chain ya doosre ko tag): interesting baat pe beech me ghuso, kisi ko TAG nahi
+            chance = GROUP_REPLY_CHANCE * group_throttle() * (0.30 if _looks_interesting(text) else 0.10)
+            if random.random() > chance:
+                return
+            if not _chime_ok(chat.id):
+                return
+            if chat_send_count(chat.id) >= 10:
+                return
 
     # ----- Sticker -----
     if is_sticker:
@@ -2904,6 +3203,11 @@ async def _handle_inner(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     typing_task = asyncio.create_task(_keep_typing(context, chat.id))
     try:
         extra_hint = ""
+        if is_group and not addressed:
+            # beech me ghusne wale replies ka hint: dost jaisa comment, kisi ko @tag nahi
+            extra_hint = ("Tum group ki doosron ki baat-cheet ke beech me khud aa gayi ho (kisi ne tumhe nahi bola). "
+                          "Ek dost jaise beech me comment karo: 1-2 chhoti lines, unki last baat pe halka mazak, reaction ya chhota sawal. "
+                          "Kisi ko @tag mat karo aur apne aap pe mat le lo, bas group ki baat me halke se judo.")
         # ----- Voice -----
         if is_voice:
             await safe_reply_text(update, "Voice abhi sun nahi paati yaar 😪 type karke bhej do na")
@@ -2927,7 +3231,8 @@ async def _handle_inner(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             await send_sneha_reaction(update)
             reply = await get_reply_with_live_typing(
                 context, chat.id,
-                get_ai_reply(clean_text, user_id, user.first_name or "dost", history, gap, extra_hint, chat.type == "private"),
+                get_ai_reply(clean_text, user_id, user.first_name or "dost", history, gap, extra_hint, chat.type == "private",
+                             group_chatter=_group_chatter(chat.id, user_id) if is_group else ""),
                 existing_typing_task=typing_task)
             if not reply:
                 if chat.type == "private" and time.time() - _busy_notice_ts.get(user_id, 0) > 180:
@@ -2939,7 +3244,7 @@ async def _handle_inner(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             if not await try_voice_reply(update, context, clean_text, reply, is_voice, chat.type == "private"):
                 await send_reply_bubbles(update, context, reply)
             try:
-                for note in await bump_stats(user_id, chat.type == "private"):
+                for note in await bump_stats(user_id, chat.type == "private", name=user.first_name or ""):
                     await asyncio.sleep(random.uniform(0.8, 1.4))
                     add_bw("tg", len(note.encode("utf-8", "ignore")) + 800)
                     await context.bot.send_message(chat_id=chat.id, text=note)
@@ -3182,6 +3487,55 @@ async def proactive_checkin_watcher(bot):
         await asyncio.sleep(900)
 
 
+_GROUP_IDLE_STARTERS = [
+    "kya chal raha hai yahan? sab chup kyu ho gaye 😪",
+    "ye group bina mere ekdum boring hai, sach me 😊",
+    "koi kuch interesting batao na, bore ho rahi hoon 😪",
+    "raat ke itne baje tak sab jaag rahe hain? mujhe toh neend nahi aa rahi 😪",
+    "wah, itni masti ho rahi hai yahan aur mujhe koi batata hi nahi 🤥",
+    "hello hello, main bhi yahan hoon, meri taraf bhi koi dekh lo 😊",
+]
+
+
+async def group_random_chatter_watcher(bot):
+    """Pahle jaisa: Sneha active group me kabhi-kabhi KHUD random message bhejti hai (bina kisi ko tag kiye)."""
+    await asyncio.sleep(180)
+    while True:
+        try:
+            await asyncio.sleep(random.uniform(280, 400))
+            if group_throttle() < 0.5:
+                continue  # quota/budget tight hai toh spontaneous message band
+            now = time.time()
+            active = []
+            for cid, buf in _group_recent.items():
+                recent = [x for x in buf if len(x) > 3 and now - x[3] < 600]
+                if len(recent) >= 3:
+                    active.append((cid, recent))
+            if not active:
+                continue
+            cid, recent = random.choice(active)
+            if _chat_flood_until.get(cid, 0) > now or chat_send_count(cid) >= 4:
+                continue
+            if now - _group_last_random.get(cid, 0) < 900:
+                continue
+            chatter = " | ".join(f"{x[1]}: {x[2]}" for x in recent[-6:])[:900]
+            line = await _ai_fun(
+                "Tum Sneha ho aur ek Telegram group me ho. Achanak, bina kisi ke pooche, baat-cheet ke beech me ghus jana hai "
+                "(jaise ek dost achanak comment kar deta hai). Group ki pichli baatein:\n" + chatter +
+                "\nIn baaton se juda EK chhota natural line bolo — mazak, sawaal ya reaction. Kisi ko @tag nahi, apna intro nahi, sirf 1 line.",
+                max_tokens=120)
+            if not line or len(line) > 160:
+                line = random.choice(_GROUP_IDLE_STARTERS)
+            _group_last_random[cid] = time.time()
+            note_chat_send(cid)
+            add_bw("tg", len(line.encode("utf-8", "ignore")) + 800)
+            ents = build_premium_emoji_entities(line, CHAT_PREMIUM_EMOJIS)
+            await bot.send_message(chat_id=cid, text=line, entities=ents or None)
+            logger.info(f"🎲 Random group chatter -> {cid}: {line[:60]!r}")
+        except Exception as e:
+            logger.warning(f"group random chatter fail: {e}")
+
+
 async def keepalive_watcher(url: str):
     """Render free plan 15 min idle pe sleep ho jaata hai. Khud ko ping karte raho (UptimeRobot bhi lagao backup ke liye)."""
     import httpx
@@ -3200,7 +3554,7 @@ BOT_COMMANDS = [
     ("start", "Start / welcome"), ("help", "Kya kya kar sakti hoon"), ("roast", "Mazedaar roast"),
     ("shayari", "Ek chhoti shayari"), ("joke", "Ek joke"), ("ship", "Couple meter"),
     ("truth", "Truth question"), ("dare", "Dare challenge"), ("kiss", "Kiss GIF"), ("slap", "Slap GIF"), ("hug", "Hug GIF"), ("crush", "Crush level check"), ("profile", "Sneha ke saath aapki dosti"), ("chatters", "Group ke top chatters"), ("couple", "Aaj ka couple"), ("new", "WordSeek game shuru"),
-    ("lb", "Leaderboard"), ("memory", "Main tumhare baare me kya jaanti hoon"), ("forget", "Meri memory se data delete"),
+    ("lb", "Leaderboard"), ("coins", "Aapke coins"), ("daily", "Roz ka coin bonus"), ("rob", "Kisi ke coins churao"), ("slots", "Coins casino"), ("rich", "Sabse ameer members"), ("memory", "Main tumhare baare me kya jaanti hoon"), ("forget", "Meri memory se data delete"),
 ]
 
 
@@ -3218,6 +3572,12 @@ def prune_caches():
     for d in (_cmd_cooldown, _act_cooldown, _busy_notice_ts, _last_db_seen, _last_voice_ts, _last_ask):
         for k in [k for k, v in d.items() if now - v > 86400]:
             d.pop(k, None)
+    for cid in [c for c, lst in _group_chime.items() if not lst or now - lst[-1] > 600]:
+        _group_chime.pop(cid, None)
+    for cid in [c for c, t in _group_last_random.items() if now - t > 7200]:
+        _group_last_random.pop(cid, None)
+    for uid in [u for u, e in _econ.items() if now - e.get("seen", 0) > 21600 and not e.get("dirty")]:
+        _econ.pop(uid, None)
     for uid, lock in list(_user_locks.items()):
         if not lock.locked() and uid not in _last_activity:
             _user_locks.pop(uid, None)
@@ -3397,6 +3757,8 @@ async def main() -> None:
                      ("truth", truth_command), ("dare", dare_command), ("ship", ship_command), ("voice", voice_command), ("bw", bw_command), ("health", health_command), ("diag", diag_command), ("compare", compare_command), ("models", models_command), ("gender", gender_command), ("kiss", kiss_command), ("slap", slap_command),
                      ("hug", hug_command), ("pat", pat_command), ("crush", crush_command),
                      ("profile", profile_command), ("level", profile_command), ("chatters", chatters_command), ("couple", couple_command),
+                     ("coins", coins_command), ("bal", coins_command), ("daily", daily_command), ("rob", rob_command),
+                     ("slots", slots_command), ("bet", slots_command), ("rich", rich_command),
                      ("wordseek", wordseek_help), ("new", wordseek_new), ("new4", wordseek_new4),
                      ("new5", wordseek_new5), ("new6", wordseek_new6), ("end", wordseek_end),
                      ("leaderboard", wordseek_lb), ("lb", wordseek_lb), ("top", wordseek_lb)]:
@@ -3422,6 +3784,7 @@ async def main() -> None:
             logger.warning(f"set_my_commands fail: {e}")
         if PROACTIVE_CHECKINS:
             tasks.append(asyncio.create_task(proactive_checkin_watcher(application.bot)))
+        tasks.append(asyncio.create_task(group_random_chatter_watcher(application.bot)))
 
     try:
         if webhook_url and not USE_POLLING:
