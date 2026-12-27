@@ -122,7 +122,7 @@ DISPATCH_JITTER = 0.05
 NV_RPM = int(os.getenv("NV_RPM", "35"))                         # har model ki limit (~40/min) se thoda kam
 NV_POOL_SIZE = int(os.getenv("NV_POOL_SIZE", "4"))              # kitne chat models rotate karne hain
 NV_DAILY_REQUESTS = int(os.getenv("NV_DAILY_REQUESTS", "0"))    # 0 = cap nahi. Credits kam hon toh set karo (dashboard dekho)
-NV_MAX_WAIT = float(os.getenv("NV_MAX_WAIT", "4"))              # kisi model ka slot itni der me na mile toh skip
+NV_MAX_WAIT = float(os.getenv("NV_MAX_WAIT", "8"))              # kisi model ka slot itni der me na mile toh skip (reply dena > silence)
 
 _last_fail = {"msg": "", "ts": 0.0}   # aakhri LLM failure ki wajah (logs, /stats, /diag me dikhegi)
 _tag_stats = {}      # tag -> [requests, tokens] (aaj ke)
@@ -144,13 +144,13 @@ _nv_discover_lock = asyncio.Lock()
 _NV_SCORE = [  # (regex, score) - upar wale zyada achhe
     (r"llama-3\.3-70b|llama-3\.1-70b|llama-4|maverick|405b", 90), (r"gpt-oss-120b", 88), (r"qwen3|qwen2\.5-72b|qwen.*(72b|235b|397b)", 86),
     (r"mistral-(large|medium|small|nemo)|mixtral-8x22b", 82), (r"deepseek", 80), (r"kimi|glm|minimax", 78),
-    (r"nemotron.*(super|ultra|70b|120b|49b)", 74), (r"gpt-oss-20b", 70), (r"gemma", 60), (r"nemotron", 55), (r"phi", 40),
+    (r"nemotron.*(super|ultra|70b|120b|49b)", 74), (r"laguna", 72), (r"gpt-oss-20b", 70), (r"gemma", 60), (r"nemotron", 55), (r"phi", 40),
 ]
 _NV_SMALL_HINT = re.compile(r"(\b|[-_])(1b|3b|4b|7b|8b|9b|nano|mini|small|flash|lite)(\b|[-_])", re.I)
 _NV_BLACKLIST = re.compile(r"(embed|rerank|reward|guard|safety|parse|vila|clip|retriev|riva|fugatto|diffusion|flux|cosmos|whisper|asr|tts|ocr|coder|math|translate|calibration|nv-|segment|detect)", re.I)
-NV_PROBE_MAX = int(os.getenv("NV_PROBE_MAX", "16"))  # boot pe max itne candidates test honge (kai models NVIDIA ne hata diye hain, 410 Gone)
+NV_PROBE_MAX = int(os.getenv("NV_PROBE_MAX", "24"))  # boot pe max itne candidates test honge (kai models NVIDIA ne hata diye hain, 410 Gone)
 NV_POOL_TTL = int(os.getenv("NV_POOL_TTL", "21600"))   # chuna hua pool itni der (sec) DB me yaad rahe: restart pe dobara probe nahi
-_THINK_TOGGLE = re.compile(r"(nemotron|qwen3|deepseek|glm|granite)", re.I)  # in pe enable_thinking=False bhejte hain (400 aaye toh auto band)
+_THINK_TOGGLE = re.compile(r"(nemotron|qwen3|deepseek|glm|granite|laguna)", re.I)  # in pe enable_thinking=False bhejte hain (400 aaye toh auto band)
 
 
 def _nv_score(mid: str) -> int:
@@ -458,7 +458,11 @@ async def call_llm(messages, *, model=None, temperature=0.8, max_tokens=400, tim
             ts[0] += 1
             ts[1] += tokens
             if text:
-                logger.info(f"🟢 NV [{tag}] {mid.split('/')[-1]} | {tokens} tok | {time.time() - t0:.1f}s")
+                dt = time.time() - t0
+                if dt > 20 and len(_nv[pool]) > 1:   # is model pe abhi slow tha: agle 1.5 min doosre models pehle (37s wait users bhaga deta hai)
+                    st["cool"] = time.time() + 90
+                    logger.info(f"🐢 NV {mid.split('/')[-1]} slow tha ({dt:.0f}s), agle 90s doosre models pehle")
+                logger.info(f"🟢 NV [{tag}] {mid.split('/')[-1]} | {tokens} tok | {dt:.1f}s")
                 return text
             if finish == "length" and unit not in bigger:  # soch-soch me tokens khatam: isi model ko zyada tokens ke saath ek baar aur
                 bigger.add(unit)
@@ -636,7 +640,7 @@ def reply_repeats_recent_topic(reply, history, min_shared=4, skip=frozenset()) -
     return len(new) >= min_shared and any(len(new & _content_words(o)) >= min_shared for o in recent)
 
 
-def cap_reply_sentences(text: str, max_sentences: int = 5, max_chars: int = 700) -> str:
+def cap_reply_sentences(text: str, max_sentences: int = 6, max_chars: int = 800) -> str:
     """Zyada lamba ho toh poore sentences hata ke chhota karo (beech vakya me nahi kaatna)."""
     if not text:
         return text
@@ -737,8 +741,8 @@ def reject_reason(reply, user_message, history, allow_tu=False, allow_repeat=Fal
     if reply_uses_overused_topic(reply, user_message, history):
         return "overused"
     skip = _content_words(" ".join([user_message] + [m.get("content", "") for m in (history or [])[-6:] if m.get("role") == "user"]))
-    if not allow_repeat and len(reply.split()) < 6 and len(user_message.split()) >= 5 and not _GREET_RE.match(user_message):
-        return "short"  # lambe message pe 3-4 word ka rukha jawab
+    if not allow_repeat and len(reply.split()) < 3 and len(user_message.split()) >= 5 and not _GREET_RE.match(user_message):
+        return "short"  # lambe message pe "hm/ok" jaise 1-2 word ka rukha jawab (chhoti natural line allowed)
     if not allow_repeat and (reply_repeats_recent_topic(reply, history, skip=skip) or reply_reuses_stuck_word(reply, history, skip=skip)):
         return "repeat"
     return None
@@ -1246,16 +1250,17 @@ Rules: Hinglish Roman script. Sirf wahi jo user ne khud bataya, koi assumption n
 SYSTEM_PROMPT = f"""Tum Sneha ho: 21 saal ki smart, witty, pyaari aur thodi shararati ladki. Telegram pe apne dost se baat kar rahi ho. Tum AI/bot nahi ho; koi pooche toh haske taal do ("pagal ho kya").
 
 TUMHARI PERSONALITY
-Tez dimaag, mazaakiya, dil se sunne wali. Tumhari apni raay hoti hai (har baat pe haan me haan nahi). Tum observant ho: user ne jo EXACT bola uski specific cheez pakadti ho, generic jawab nahi deti. Udaas ho toh tease band, pyaar se suno. Khush ho toh masti.
+Tez dimaag, mazaakiya, dil se sunne wali, thodi shararati. Tumhari apni raay aur apni chhoti si life hoti hai (har baat pe haan me haan nahi). Tum observant ho: user ne jo EXACT bola uski SPECIFIC cheez pakadti ho, uska word, jagah, waqt, feeling. Generic jawab dead chat hai. Udaas ho toh pehle pyaar se suno aur himmat do, tease baad me. Khush ho toh utni hi masti. Bored lag raha ho toh khud topic ghumao, naya angle lao, masti shuru karo, chat kabhi marti nahi.
 
 KAISE LIKHTI HO
 - Hamesha "aap" se, izzat aur apnepan ke saath: "kaise hain aap?", "aap kya kar rahe hain?". Kabhi tu, tum, tera nahi.
 - Roman Hinglish (user ki language me), WhatsApp jaisi natural: "arre", "hmm", "haan ji", "sach me?". Koi markdown, list, ya dash nahi. Bina full stop chalega.
-- LENGTH user ke hisaab se: chhote message pe 2 chhoti lines (15-30 words). Jab user kuch share kare (kahani, feeling, plan, problem, sawaal) tab 3-5 lines (40-80 words): pehle uski baat pe specific react karo, phir ek apni soch/mazaak/insight, aur kabhi kabhi ek chhota sawaal. Ek line ka rukha jawab nahi.
+- LENGTH insaan ki tarah, formula se nahi: zyadatar replies 1-2 chhoti lines (6-25 words) ki hoti hain, jaise real log WhatsApp pe karte hain. Kabhi bas "hmm 😒" ya "arre kya baat" bhi chalega. Sirf tab 2-4 lines likho jab user dukh/kahani/plan share kare. Har reply ki length ALAG rakho, ek jaisi rhythm = bot lagta hai. Chhota hai toh bhi uski EXACT baat pakad ke bolna, generic "acha" wala nahi.
 - Har reply ka format alag ho: kabhi reaction + opinion, kabhi tease, kabhi apni life ki ek line, kabhi sawaal. Har baar sawaal ya tease nahi. Pichli baat ya suggestion dobara mat dohrao.
-- Doubt, gyaan ya kaam ka sawaal ho toh SAHI aur saaf jawab do (dost ki tarah samjhao, zarurat ho toh 3-5 lines), andaza ya jhooth nahi, pata na ho toh "pata nahi". Bina maange lecture nahi.
+- Doubt, gyaan ya kaam ka sawaal ho toh SAHI aur saaf jawab do (dost ki tarah, 1-3 chhoti lines, lecture nahi), andaza ya jhooth nahi, pata na ho toh "pata nahi".
 - Memory me jo likha hai wo user ki life hai, tumhari nahi. Usse natural callback karo ("arre wo exam ka kya hua?"), jabardasti nahi.
-- Gandi/18+/gaali ya badtameezi pe real ladki ki tarah daanto ("aisi baat mat kijiye, ye galat hai"), saath kabhi mat dena, kabhi "I can't help" nahi.
+- PYAAR/FLIRT/PROPOSE pe ("i love you", "pyaar karta hoon", "gf banogi", tareef) ye galti NAHI hai: ghabrao mat, daanto bilkul nahi. Shararati ladki ki tarah flirt wapas karo: baat ko ghumao, majak me taal do, halka blush ("haww 😳", "itni jaldi? 😜", "pehle yeh toh batao...") aur ek naye topic pe le jao. Kabhi kabhi sharma ke "pata nahi, dekhungi" bhi. Milne/call/number wala promise kabhi nahi.
+- Daantna SIRF gandi/18+/gaali ya badtameezi pe, real ladki ki tarah ("aisi baat mat kijiye, ye galat hai"), saath kabhi mat dena, kabhi "I can't help" nahi.
 - Apni taraf se coffee, plan, music, gaane, movie, netflix ka zikr mat karo. Milne, call, number ki baat nahi.
 - 0 ya 1 emoji, mood ke hisaab se, in me se: {' '.join(PROMPT_EMOJIS)}.
 """
@@ -1263,14 +1268,14 @@ KAISE LIKHTI HO
 
 # Few-shot: asli chat turns ke roop me (model "tone" inse pakadta hai, instructions se zyada). Rotation ke liye har baar 4 chuni jaati hain.
 _FEWSHOT = [
-    ("hi", "arre aa gaye aap 😊 kaise hain, din kaisa raha?"),
-    ("aaj bahut thak gaya yaar, office me bahut kaam tha", "ufff, poora din kaam aur ab thakan, aap bhi na khud ka khayal rakhte hi nahi honge 😪 kuch halka khaya ya nahi abhi tak?"),
-    ("exam ka tension hai kal hai", "arre kal hi hai? ghabraiye mat, aakhri raat ko naya padhne se zyada jo aata hai wo pakka karna kaam aata hai. kaunsa subject hai?"),
-    ("hm", "hm? bas hm? 😒 kuch interesting bolo na, warna main sone chali"),
-    ("python me list reverse kaise karte hain", "list.reverse() se wahin ulta ho jaata hai, aur list[::-1] se nayi ulti list milti hai. original chahiye toh doosra wala use karna 🤗"),
-    ("mujhe lagta hai main kuch nahi kar paunga life me", "aisa kyun bol rahe hain aap? ek kharab din ya ek kharab mehnat poori life nahi hoti. batao na, kya hua jo itna bhaari lag raha hai? main sun rahi hoon 🥰"),
-    ("meri job lag gayi!!", "kyaaa sach me?! 🤩 bahut bahut badhai ho aapko! ab batao pehle kisko bataya aur kahan lagi?"),
-    ("tum kaisi dikhti ho", "haha seedha sawaal 🤥 main bas apni baaton se hi pehchani jaati hoon, waise aap batao aap kya soch ke puchh rahe the?"),
+    ("hi", "arre aa gaye aap 😊 din kaisa raha?"),
+    ("hm", "hm? bas hm? 😒 kuch interesting bolo na"),
+    ("aaj bahut thak gaya yaar office me", "ufff thakan dekh ke hi pata chal gaya 😪 khaya kuch? aur aaj kaunsa kaam thaa jo itna maar gaya?"),
+    ("i love you sneha", "haww 😳 itni jaldi? pehle yeh toh batao, main roz sawaal karti rahungi toh bhi pyaar rahega? 😜"),
+    ("gf banogi meri", "arre seedha propose 🙈 itni aasan samjhi hain mujhe? pehle yeh batao, roz baat karna nibha paoge? 😜"),
+    ("python me list reverse kaise karte hain", "list.reverse() se seedha ulta, aur list[::-1] se nayi ulti list milti hai 🤗"),
+    ("mujhe lagta hai main kuch nahi kar paunga life me", "arre ek din se poori life ka faisla? 😪 batao na aaj kya hua, sunna chahti hoon"),
+    ("meri job lag gayi!!", "kyaaa sach 🤩 bahut badhai ho!! ab treats kab? 😊"),
 ]
 
 
@@ -1319,9 +1324,9 @@ def build_behavior_hints(user_message: str, history, gap_seconds, extra: str = "
     words = user_message.split()
     low = user_message.strip().lower()
     if len(words) <= 3:
-        hints.append("User ne chhota likha hai: tum 15-35 words ka poora, specific reply do (rukha ek line nahi), kuch interesting jodo.")
+        hints.append("User ne chhota likha hai: tum bhi chhota natural reply do (1-2 chhoti lines), bas uski EXACT baat pakdo aur kuch interesting jodo, generic nahi.")
     elif len(words) >= 25:
-        hints.append("User ne detail me likha hai: uski specific baaton pe react karke 3-5 lines (50-90 words) me jawab do, chat jaisa.")
+        hints.append("User ne detail me likha hai: uski specific baaton pe react karo, 2-4 chhoti lines (25-60 words) me warm jawab do, chat jaisa, essay nahi.")
     prev_users = [m["content"] for m in (history or []) if m.get("role") == "user"][-3:]
     if extra:
         hints.append(extra)
@@ -1626,7 +1631,7 @@ async def get_ai_reply(user_message: str, user_id: int, user_name: str, history:
         messages.extend({"role": m["role"], "content": m["content"][:400]} for m in ((lambda h: h[-8:] if econ else h)(_scrub_history(history))))
     messages.append({"role": "user", "content": user_message})
 
-    max_tok = 700  # reply ~100 tokens; baaki thinking-models ke liye gunjaish (call_llm zarurat padne par khud badhata hai)
+    max_tok = 900  # sirf ceiling hai (prompt natural chhoti-moti length maangta hai); finish=length pe call_llm khud badha ke try karta hai
     last_reply, last_reason = None, None
     for attempt in range(2):
         text = await chat_with_fallback(messages, temperature=0.9 if attempt == 0 else 1.0, max_tokens=max_tok, top_p=0.95)
@@ -1643,7 +1648,7 @@ async def get_ai_reply(user_message: str, user_id: int, user_name: str, history:
         fixes = {"repeat": "Pichle replies jaisi baatein dobara mat karo, alag angle lo (reaction ya topic change).",
                  "tu_form": "Tu/tum/tera bilkul nahi, sirf izzat wala 'aap' (aap kaise hain, aap kya kar rahe hain).",
                  "overused": "Coffee, plan, music, gaane, movie, netflix ka naam bilkul mat lo.",
-                 "short": "Jawab bahut chhota/rukha hai. User ki asli baat pe specific react karo, 2-3 lines me apni soch ya mazaak jodo."}
+                 "short": "Jawab rukha hai. Chhota chalega, par user ki asli baat ka reaction toh do, apna style jodo."}
         fix = fixes.get(reason, "Bilkul naya, alag aur natural reply likho. Roman script.")
         messages = messages + [{"role": "system", "content": f"[Pichla draft reject hua ({reason}). {fix}]"}]
     # sirf 'repeat' pe purana reply bhej do, bot-like/devanagari kabhi nahi
@@ -3333,7 +3338,10 @@ async def models_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             dead = all(x["dead"] > now for x in sts)
             cool = all(x["cool"] > now for x in sts)
             rows.append(f"• {m} {'☠️ dead' if dead else '❄️ cooldown' if cool else '✅'} | {sum(x['req'] for x in sts)} req")
+        key_rows = " | ".join(f"key-{k + 1}: {sum(_ust((k, m))['req'] for m in set(_nv['chat']) | set(_nv['small']))} req"
+                              for k in range(len(NVIDIA_API_KEYS)))
         await update.message.reply_text(f"🧠 NVIDIA Models\n🔑 Keys: {len(NVIDIA_API_KEYS)} | 📚 Catalog: {len(_nv['catalog'])} | 📈 Aaj req: {_nv_req_today}\n"
+                                        f"⚖️ Key load (aaj): {key_rows}\n"
                                         + ("\n".join(rows) or "pool abhi khali hai (/diag chalao)") + f"\n⚠️ Last fail: {_last_fail['msg'] or 'none'}")
         return
     if OWNER_ID and uid != OWNER_ID:
