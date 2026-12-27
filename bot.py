@@ -2600,6 +2600,16 @@ async def couple_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # ============================================================
 # VOICE (Groq Whisper)
 # ============================================================
+_LOVE_TOKENS = {"love", "luv", "pyaar", "pyar", "miss", "babu", "jaan", "jaanu", "shona", "kiss", "hug", "sweetheart",
+                "darling", "crush", "marry", "mishti", "cutie"}
+_LOVE_PHRASES = ("love you", "miss you", "tumse pyaar", "i like you", "mujhe pasand", "tum cute", "you are cute", "tum bahut pyari")
+_SPECIAL_TOKENS = {"birthday", "bday", "janamdin", "anniversary", "congrats", "congratulations", "badhai", "mubarak",
+                   "diwali", "holi", "eid", "christmas"}
+_SPECIAL_PHRASES = ("happy birthday", "new year", "pass ho gaya", "job lag gayi")
+_GREET_PHRASES = ("good night", "good morning", "shubh ratri", "suprabhat")
+_last_voice_ts = {}   # uid -> aakhri voice note kab bheja (VOICE_COOLDOWN ke liye)
+
+
 def voice_trigger_chance(text: str, reply: str = "", incoming_voice: bool = False, private: bool = True) -> float:
     if is_explicit(text):
         return 0.0
