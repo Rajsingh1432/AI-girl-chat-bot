@@ -57,7 +57,7 @@ DATABASE_URL = os.getenv("DATABASE_URL")
 CHAT_MODEL = "nv-chat"
 SUMMARY_MODEL = "nv-small"
 
-# Group me bina mention ke (bot admin ho tab) kitne % messages ka reply de. 1.0 = sabka (purana behaviour)
+# Group me bina tag/bina mention ke random messages ka kitne % pe reply de. 1.0 = sab pe fatak se (purana behaviour)
 GROUP_REPLY_CHANCE = float(os.getenv("GROUP_REPLY_CHANCE", "1.0"))
 # Kaafi din baad gayab user ko DM me yaad dilana (Nova jaisa "VPS ka kya hua?")
 PROACTIVE_CHECKINS = os.getenv("PROACTIVE_CHECKINS", "1") == "1"
@@ -86,13 +86,30 @@ for i in range(1, 101):
     if k and k not in NVIDIA_API_KEYS:
         NVIDIA_API_KEYS.append(k)
 
+# Gemini BACKUP keys (Google AI Studio ki AIza... wali): GEMINI_API_KEYS env (comma se) ya
+# GEMINI_API_KEY_1..10, YA seedha NVIDIA_API_KEYS me hi AIza wali keys daal do — auto pakad lega.
+GEMINI_API_KEYS = []
+for k in (os.getenv("GEMINI_API_KEYS") or os.getenv("GEMINI_API_KEY") or "").split(","):
+    k = k.strip()
+    if k and k not in GEMINI_API_KEYS:
+        GEMINI_API_KEYS.append(k)
+for i in range(1, 11):
+    k = (os.getenv(f"GEMINI_API_KEY_{i}") or "").strip()
+    if k and k not in GEMINI_API_KEYS:
+        GEMINI_API_KEYS.append(k)
+for k in [x for x in NVIDIA_API_KEYS if x.startswith("AIza")]:  # AIza = Gemini key, NVIDIA pool me nahi chalengi
+    NVIDIA_API_KEYS.remove(k)
+    if k not in GEMINI_API_KEYS:
+        GEMINI_API_KEYS.append(k)
+
 NV_BASE = os.getenv("NV_API_BASE", os.getenv("NVIDIA_API_BASE", "https://integrate.api.nvidia.com/v1")).rstrip("/")
 NVIDIA_API_BASE = NV_BASE  # <-- ye line add kar do (alias)
 
-if not BOT_TOKEN or not NVIDIA_API_KEYS:
-    raise ValueError("BOT_TOKEN aur kam se kam ek NVIDIA_API_KEY_1 (nvapi-...) set karna zaroori hai!")
+if not BOT_TOKEN or (not NVIDIA_API_KEYS and not GEMINI_API_KEYS):
+    raise ValueError("BOT_TOKEN aur kam se kam ek NVIDIA_API_KEY_1 (nvapi-...) ya GEMINI_API_KEY (AIza-...) set karna zaroori hai!")
 
-logger.info(f"✅ Total {len(NVIDIA_API_KEYS)} NVIDIA API keys loaded hui!")
+logger.info(f"✅ Total {len(NVIDIA_API_KEYS)} NVIDIA API keys loaded hui!" +
+            (f" (+{len(GEMINI_API_KEYS)} Gemini backup keys)" if GEMINI_API_KEYS else ""))
 BOOT_TS = time.time()
 _shared_http = httpx.AsyncClient(timeout=30.0, limits=httpx.Limits(max_connections=100, max_keepalive_connections=30))
 
@@ -122,7 +139,8 @@ DISPATCH_JITTER = 0.05
 NV_RPM = int(os.getenv("NV_RPM", "35"))                         # har model ki limit (~40/min) se thoda kam
 NV_POOL_SIZE = int(os.getenv("NV_POOL_SIZE", "4"))              # kitne chat models rotate karne hain
 NV_DAILY_REQUESTS = int(os.getenv("NV_DAILY_REQUESTS", "0"))    # 0 = cap nahi. Credits kam hon toh set karo (dashboard dekho)
-NV_MAX_WAIT = float(os.getenv("NV_MAX_WAIT", "8"))              # kisi model ka slot itni der me na mile toh skip (reply dena > silence)
+NV_MAX_WAIT = float(os.getenv("NV_MAX_WAIT", "8"))              # background ka slot-wait cap (reply dena > silence)
+NV_MAX_WAIT_CHAT = float(os.getenv("NV_MAX_WAIT_CHAT", "25"))   # chat reply 429 cooldown pe bhi itna wait karegi (silent hone se better)
 
 _last_fail = {"msg": "", "ts": 0.0}   # aakhri LLM failure ki wajah (logs, /stats, /diag me dikhegi)
 _tag_stats = {}      # tag -> [requests, tokens] (aaj ke)
@@ -386,9 +404,12 @@ async def throttle_dispatch():
         _last_dispatch_time = time.time()
 
 
-async def nv_acquire(pool: str, tried: set):
-    """Pool me se wo (key, model) jiska slot sabse jaldi khulta hai; uske RPM spacing ke hisaab se thoda ruk ke wapas karta hai."""
+async def nv_acquire(pool: str, tried: set, max_wait: float | None = None):
+    """Pool me se wo (key, model) jiska slot sabse jaldi khulta hai (RPM spacing + 429 cooldown dono ginte hue);
+    max_wait tak intezaar karke wapas karta hai, warna None (caller agla unit/fallback try karega)."""
     await nv_ensure_ready()
+    if max_wait is None:
+        max_wait = NV_MAX_WAIT
     now = time.time()
     if now < _nv_auth_bad_until:
         return None
@@ -399,12 +420,12 @@ async def nv_acquire(pool: str, tried: set):
         for m in _nv[pool]:
             u = (k, m)
             st = _ust(u)
-            if u in tried or st["dead"] > now or st["cool"] > now:
+            if u in tried or st["dead"] > now:
                 continue
-            wait = max(0.0, st["next"] - now)
+            wait = max(0.0, st["next"] - now, st["cool"] - now)  # 429 cooldown ka wait sahi hai: uske baad window khul jaati hai
             if best is None or wait < best[0]:
                 best = (wait, u)
-    if best is None or best[0] > NV_MAX_WAIT:
+    if best is None or best[0] > max_wait:
         return None
     wait, u = best
     st = _ust(u)
@@ -427,8 +448,11 @@ async def call_llm(messages, *, model=None, temperature=0.8, max_tokens=400, tim
     while attempts < max_attempts:
         attempts += 1
         unit = None
+        # chat reply ko 429 cooldown ka bhi intezaar (user ko typing dikh rahi hai, silence se better);
+        # background (summary/gender/fun) jaldi haan-kahe taaki chat ke liye slot khela rahe
+        mw = NV_MAX_WAIT_CHAT if tag == "chat" else NV_MAX_WAIT
         for pl in ([pool] + (["chat"] if pool == "small" else [])):
-            unit = await nv_acquire(pl, tried)
+            unit = await nv_acquire(pl, tried, max_wait=mw)
             if unit:
                 break
         if unit is None:
@@ -532,6 +556,11 @@ async def call_llm(messages, *, model=None, temperature=0.8, max_tokens=400, tim
             st["cool"] = time.time() + 15
             logger.warning(f"⚠️ NV {mid} [{code}]: {body_txt}")
     logger.warning(f"⏳ [{tag}] NVIDIA: koi model kaam nahi aaya | aakhri error: {_last_fail['msg'] or 'koi nahi (sab models cooldown me / RPM slot nahi mila)'}")
+    if _ext_providers:  # NV sab fail: Gemini/EXT backup try — 429 pe bhi reply milega, typing ke baad silence nahi
+        text = await call_external(messages, temperature=temperature, max_tokens=min(max_tokens, 500), top_p=top_p)
+        if text:
+            logger.info(f"↪️ Backup provider ne [{tag}] ka jawab diya")
+            return text
     return None
 
 
@@ -1115,6 +1144,19 @@ def get_rich_db(limit: int = 8):
         return []
 
 
+def get_group_rich_db(chat_id: int, since: float, limit: int = 10):
+    """Is group ke (30 din se active) members ko unke coins ke hisaab se — economy table se JOIN (1 hi query)."""
+    try:
+        return db_exec(
+            "SELECT g.user_id, COALESCE(e.coins, 0), COALESCE(NULLIF(e.name, ''), g.name) FROM group_activity g "
+            "LEFT JOIN economy e ON e.user_id = g.user_id WHERE g.chat_id = %s AND g.last_seen > %s "
+            "ORDER BY COALESCE(e.coins, 0) DESC, g.last_seen DESC LIMIT %s",
+            (chat_id, since, limit), "all") or []
+    except Exception as e:
+        logger.warning(f"group_rich fail: {e}")
+        return []
+
+
 def flush_group_activity_db(items: list, day: str):
     now = time.time()
     for chat_id, user_id, name, delta in items:
@@ -1274,9 +1316,18 @@ def _apply_telegram_name_fallback(summary: str, telegram_name: str | None) -> st
     return "\n".join(lines)
 
 
+_last_summary_run = {}   # uid -> ts: summary throttle (background load kam, 429 pressure me skip)
+
+
 async def generate_summary(user_id: int, history: list, telegram_name: str | None = None):
     if len(history) < 4 or not DATABASE_URL or budget_used(SUMMARY_MODEL) > 0.7:
         return
+    now = time.time()
+    if now - _last_summary_run.get(user_id, 0) < 1800:   # 30 min me ek summary kaafi hai; slots chat ke liye khodo
+        return
+    if any(_ust((k, m))["cool"] > now for k in range(len(NVIDIA_API_KEYS)) for m in _nv["chat"]):
+        return   # 429 pressure chal raha hai: chat pehle, summary baad me khud pakad legi
+    _last_summary_run[user_id] = now
     try:
         old_summary = await adb(get_user_summary, user_id)
         chat_text = "\n".join(f"{'User' if m.get('role') == 'user' else 'Sneha'}: {m.get('content', '')}" for m in history[-14:])
@@ -1532,6 +1583,11 @@ def _load_ext_providers() -> list:
         if base and key and model:
             out.append({"name": pre, "base": base, "key": key, "model": model,
                         "rpm": int(os.getenv(f"{pre}_RPM", "25")), "next": 0.0, "cool": 0.0})
+    # Gemini backup: NV/EXT sab fail hone ke BAAD hi ek-ek key try hoti hai (Google ka OpenAI-compatible endpoint)
+    gmodel = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip() or "gemini-2.5-flash"
+    for i, k in enumerate(GEMINI_API_KEYS):
+        out.append({"name": f"Gemini{i + 1}", "base": "https://generativelanguage.googleapis.com/v1beta/openai",
+                    "key": k, "model": gmodel, "rpm": int(os.getenv("GEMINI_RPM", "10")), "next": 0.0, "cool": 0.0})
     return out
 
 
@@ -1587,15 +1643,9 @@ async def call_external(messages, *, temperature, max_tokens, top_p):
 
 
 async def chat_with_fallback(messages, *, temperature, max_tokens, top_p):
-    """NVIDIA chat pool (rotation); sab fail ho toh external providers (EXT_*), warna None."""
-    text = await call_llm(messages, model=CHAT_MODEL, temperature=temperature, max_tokens=max_tokens,
+    """NVIDIA chat pool (rotation); sab fail ho toh backup providers (EXT_*/Gemini) — ye sab call_llm ke andar hi ho chuka hai."""
+    return await call_llm(messages, model=CHAT_MODEL, temperature=temperature, max_tokens=max_tokens,
                           timeout=40.0, top_p=top_p, tag="chat")
-    if text:
-        return text
-    text = await call_external(messages, temperature=temperature, max_tokens=min(max_tokens, 500), top_p=top_p)
-    if text:
-        logger.info("↪️ External provider use hua")
-    return text
 
 
 _last_ask = {}
@@ -1748,6 +1798,8 @@ BUSY_REPLIES = [
     "ek second yaar, net thoda slow chal raha hai 😪",
     "abhi thodi der me baat karti hoon, load zyada hai 🙏",
     "arre thoda ruko na, abhi reply nahi ban pa raha 😪",
+    "network ka mood kharab hai, do minute me wapsi 🙏",
+    "server thoda thak gaya hai, thodi der me pakka reply 🙏",
 ]
 
 
@@ -2074,7 +2126,7 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         "/rob @naam, kisi ke coins churao (pakde gaye toh jurmana dena padega)\n"
         "/slots 50, coins ka casino (triple = 6x jeet)\n"
         "/coins, apna wallet (reply karke kisi aur ka bhi)\n"
-        "/rich, sabse ameer members ki list\n"
+        "/rich, group ke ameer log — neeche button se 🌍 All India Richest bhi\n"
         "/profile, dosti level aur streak (kisi ke message pe reply karke unka bhi)\n"
         "/chatters, group ke top chatters\n"
         "/couple, aaj ka couple (group me)\n"
@@ -2082,7 +2134,7 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         "/memory, main tumhare baare me kya jaanti hoon\n"
         "/gender ladka ya ladki, agar main galat samjhun toh sudhar do\n"
         "/forget, meri memory se tumhara data delete\n"
-        "Group me main baat-cheet ke beech me bhi ghus jaati hoon 😊 aur @mention karo toh turant reply 🥰\n"
+        "Group me random baaton pe bhi chat karti hoon; mere msg pe reply ya @mention karo toh turant reply 🥰\n"
         "Voice note bhi bhej sakte ho, sun leti hoon 🎧\nKabhi kabhi pyaar se main bhi voice bhejti hoon")
 
 
@@ -2463,8 +2515,8 @@ def _mention(uid, name):
     return f'<a href="tg://user?id={uid}">{name}</a>' if uid else name
 
 
-def resolve_target(update: Update, context):
-    """(user_id|None, naam|None, is_bot). Reply > text_mention > @username/naam arg."""
+async def resolve_target(update: Update, context):
+    """(user_id|None, naam|None, is_bot). Reply > text_mention > @username arg (bot.get_chat se asli id nikalti hai)."""
     msg = update.message
     rm = msg.reply_to_message
     if rm and rm.from_user:
@@ -2475,6 +2527,14 @@ def resolve_target(update: Update, context):
             return ent.user.id, (ent.user.first_name or "koi"), ent.user.is_bot
     if context.args:
         raw = " ".join(context.args)[:30]
+        arg = (context.args[0] or "").strip()
+        if arg.startswith("@") and len(arg) > 2:
+            try:   # @username -> user id (bot ne wo user kahin dekha ho toh chalta hai)
+                full = await context.bot.get_chat(arg)
+                if full and full.id and not full.is_bot:
+                    return full.id, (full.first_name or arg), False
+            except Exception:
+                pass
         return None, raw, False
     return None, None, False
 
@@ -2500,7 +2560,7 @@ async def _action_command(update: Update, context: ContextTypes.DEFAULT_TYPE, ac
     now = time.time()
     if now - _act_cooldown.get(me.id, 0) < 8:
         return
-    tid, tname, is_bot = resolve_target(update, context)
+    tid, tname, is_bot = await resolve_target(update, context)
     if not tname:
         await update.message.reply_text(f"Aise use karo: /{action} @naam (ya kisi ke message pe reply karke /{action})")
         return
@@ -2531,7 +2591,7 @@ async def pat_command(update, context): await _action_command(update, context, "
 
 async def crush_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     me = update.effective_user
-    tid, tname, is_bot = resolve_target(update, context)
+    tid, tname, is_bot = await resolve_target(update, context)
     if not tname:
         await update.message.reply_text("Aise use karo: /crush @naam (ya kisi ke message pe reply karke /crush)")
         return
@@ -2636,7 +2696,7 @@ async def stats_flush_watcher():
 
 async def profile_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     me = update.effective_user
-    tid, tname, is_bot = resolve_target(update, context)
+    tid, tname, is_bot = await resolve_target(update, context)
     uid, name = (tid, tname) if tid and not is_bot else (me.id, me.first_name or "Aap")
     st = await get_stats(uid)
     econ = await get_econ(uid, name) if uid != context.bot.id else None
@@ -2729,7 +2789,7 @@ def add_coins(uid: int, delta: int, earned: bool = False):
 
 async def coins_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     me = update.effective_user
-    tid, tname, is_bot = resolve_target(update, context)
+    tid, tname, is_bot = await resolve_target(update, context)
     uid, name = (tid, tname) if tid and not is_bot else (me.id, me.first_name or "Dost")
     if uid == context.bot.id:
         await update.message.reply_text("Mere bag me sirf tumhari baatein hoti hain, coins nahi 😪")
@@ -2741,7 +2801,7 @@ async def coins_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
                           f"✨ Coins: <b>{_fmt_coins(e['coins'])}</b>\n"
                           f"🔥 Daily streak: {e['daily_streak']} din\n"
                           f"🤥 Rob record: {e['robs_won']} safal, {e['robs_lost']} pakde gaye\n\n"
-                          f"✨ Roz /daily lo, baat karte raho aur /slots bhi try kar lo 😊", parse_mode="HTML")
+                          f"✨ Roz /daily lo, baat karte raho — aur poora game guide /games me hai 😊", parse_mode="HTML")
 
 
 async def daily_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -2765,9 +2825,17 @@ async def daily_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def rob_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     me = update.effective_user
-    tid, tname, is_bot = resolve_target(update, context)
-    if not tid or is_bot:
-        await update.message.reply_text("Aise use karo: /rob @naam (ya kisi ke message pe reply karke /rob)")
+    if update.effective_chat.type == "private":
+        await update.message.reply_text("🤥 /rob group ka game hai! Apne group me kisi member ke message pe REPLY karke /rob karo 😄\n"
+                                        "💡 Hint: 40% chance safal, pakde gaye to 100-250 jurmana — full guide: /games")
+        return
+    tid, tname, is_bot = await resolve_target(update, context)
+    if is_bot:
+        await update.message.reply_text("😅 Bots ko rob karne se coins nahi milte, sirf disappointment milta hai")
+        return
+    if not tid:
+        await update.message.reply_text("🤥 Is naam ka user nahi mila. Kisi ke message pe REPLY karke /rob karo, ya @mention karke bhejo\n"
+                                        "💡 Hint: 40% chance safal, pakde gaye to 100-250 jurmana — full guide: /games")
         return
     if tid == me.id:
         await update.message.reply_text("Khud ko hi rob kar lega? 😂 Apna hi paisa udna fir bhi maza nahi aayega 🤥")
@@ -2812,14 +2880,19 @@ _SLOT_REELS = ["❤️", "🔥", "😊", "😪", "😴", "🎉", "👑"]  # 7 re
 
 async def slots_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     uid = update.effective_user.id
-    if not _cooldown_ok(uid, 8):
+    now = time.time()
+    left = 8 - (now - _cmd_cooldown.get(uid, 0))
+    if left > 0:
+        await update.message.reply_text(f"⏳ {int(left) + 1} second ruko, machine abhi garam hai 😄")
         return
+    _cmd_cooldown[uid] = now
     try:
         bet = int(re.sub(r"[^\d]", "", " ".join(context.args or "")) or 0)
     except ValueError:
         bet = 0
     if bet < 10 or bet > 1000:
-        await update.message.reply_text("Aise khelo: /slots 50  (10 se 1000 coins ke beech)")
+        await update.message.reply_text("Aise khelo: /slots 50  (10 se 1000 coins ke beech)\n"
+                                        "🎁 Payout: do same = 2x, teen same = 6x, 👑👑👑 = 10x jackpot")
         return
     e = await get_econ(uid, update.effective_user.first_name or "Dost")
     if int(e["coins"]) < bet:
@@ -2837,6 +2910,8 @@ async def slots_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     else:
         line = random.choice(["😪 galat! paisa gaya, dil mat todo", "🤥 aaj luck nahi hai, kal try karna",
                               "😦 arey! itni kharab hand, bhagwan sab dekhta hai"])
+        if random.random() < 0.35:
+            line += "\n💡 Hint: do same = 2x, teen same = 6x, 👑👑👑 = 10x jackpot"
     if win:
         add_coins(uid, win, earned=True)
     res = f"👑 Jeet gaye! {_fmt_coins(win)} coins tumhare ({win // bet}x) ✨" if win else ""
@@ -2846,22 +2921,112 @@ async def slots_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
                           + f"🤥 Bag me ab {_fmt_coins(e['coins'])} coins bache", parse_mode="HTML")
 
 
+_RICH_STATUS = [(100000, "👑 Crorepati"), (50000, "💎 Ameer"), (20000, "💰 Paisa hi paisa"),
+                (5000, "😎 Thik-thak set"), (1000, "🙂 Chalte-firte"), (0, "🥺 Gareeb")]
+
+
+def _rich_status(c: int) -> str:
+    for lim, s in _RICH_STATUS:
+        if c >= lim:
+            return s
+    return "🥺 Gareeb"
+
+
+def _rich_merge(rows: list) -> list:
+    """DB rows + live _econ (jo abhi flush nahi hua) — jo bada wahi count hota hai."""
+    out = []
+    for uid, c, nm in rows:
+        c = int(c or 0)
+        if uid in _econ and int(_econ[uid]["coins"]) > c:
+            c = int(_econ[uid]["coins"])
+        out.append((uid, c, _econ.get(uid, {}).get("name") or nm or "Dost"))
+    return out
+
+
+async def _rich_build(mode: str, chat) -> str:
+    if mode == "grp":
+        rows = _rich_merge(await adb(get_group_rich_db, chat.id, time.time() - 30 * 86400, 10))
+        head = f"👑 <b>{html.escape((chat.title or 'Is group')[:40])} ke Richest</b>\n"
+        empty = "Is group ka data abhi nahi bana 🤷‍♀️ log baat karo aur /daily lo — 30 din ke active members hi list me aate hain 😊"
+    else:
+        rows = _rich_merge(await adb(get_rich_db, 10))
+        head = "🌍 <b>All India Richest</b> — jitne groups me main hoon, sabka muqabla ek saath\n"
+        empty = "Abhi koi ameer nahi mila, pehle tum hi kama lo 😊"
+    if not rows:
+        return head + "\n" + empty
+    medals = ["🥇", "🥈", "🥉"]
+    lines = []
+    for i, (uid, c, nm) in enumerate(rows):
+        tag = medals[i] if i < 3 else f"<b>{i + 1}.</b>"
+        lines.append(f"{tag} {_mention(uid, nm)} — <b>{_fmt_coins(c)}</b> · {_rich_status(c)}")
+    return head + "\n" + "\n".join(lines) + "\n\n🤥 List me aana hai? /daily lo, rob karo, baat karte raho 😊"
+
+
+def _rich_kb(mode: str, is_group: bool):
+    if not is_group:  # DM me group board hi nahi hota, button ki zaroorat nahi
+        return None
+    btn = (InlineKeyboardButton("🌍 Switch to All India Richest", callback_data="rich:all") if mode == "grp"
+           else InlineKeyboardButton("👥 Switch to is group ke Richest", callback_data="rich:grp"))
+    return InlineKeyboardMarkup([[btn]])
+
+
 async def rich_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/rich: group me -> group ka board + toggle button; DM me -> All India board."""
     if not DATABASE_URL:
         await update.message.reply_text("Coins ki list ke liye database chahiye, abhi set nahi hai 😪")
         return
-    rows = await adb(get_rich_db, 8)
-    rows = [(uid, _econ[uid]["coins"] if uid in _econ and int(_econ[uid]["coins"]) > int(c) else int(c), nm) for uid, c, nm in rows]
-    if not rows:
-        await update.message.reply_text("Abhi koi ameer nahi hai, coins kamao pehle 😊")
+    chat = update.effective_chat
+    is_grp = chat.type in ("group", "supergroup")
+    mode = "grp" if is_grp else "all"
+    await update.message.reply_text(await _rich_build(mode, chat), parse_mode="HTML",
+                                    reply_markup=_rich_kb(mode, is_grp), disable_web_page_preview=True)
+
+
+async def rich_board_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/rich board ka toggle button: is group ka top <-> All India Richest."""
+    cq = update.callback_query
+    if not cq or not DATABASE_URL:
         return
-    medals = ["👑", "🔥", "✨"] + [f"{i}." for i in range(4, 9)]
-    lines = []
-    for i, (uid, c, nm) in enumerate(rows):
-        nm = _econ.get(uid, {}).get("name") or nm or "Dost"
-        lines.append(f"{medals[i]} {_mention(uid, nm)} — {_fmt_coins(c)}")
-    await safe_reply_text(update, "👑 <b>Sabse ameer log</b>\n\n" + "\n".join(lines) +
-                                  "\n\n🤥 List me aana hai? /daily lo, rob karo, baat karte raho 😊", parse_mode="HTML")
+    await cq.answer()
+    msg = cq.message
+    chat = msg.chat if msg else None
+    if not chat:
+        return
+    is_grp = chat.type in ("group", "supergroup")
+    mode = "all" if (cq.data or "") == "rich:all" else "grp"
+    if mode == "grp" and not is_grp:
+        mode = "all"
+    try:
+        await cq.edit_message_text(await _rich_build(mode, chat), parse_mode="HTML",
+                                   reply_markup=_rich_kb(mode, is_grp), disable_web_page_preview=True)
+    except Exception as e:
+        if "not modified" in str(e).lower():
+            return
+        try:  # 48h+ purana message edit nahi hota: fresh bhej do
+            await context.bot.send_message(chat.id, await _rich_build(mode, chat), parse_mode="HTML",
+                                           reply_markup=_rich_kb(mode, is_grp), disable_web_page_preview=True)
+        except Exception as e2:
+            logger.warning(f"rich board switch fail: {str(e2)[:90]}")
+
+
+async def games_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    me = update.effective_user
+    e = await get_econ(me.id, me.first_name or "Dost")
+    await update.message.reply_text(
+        "🎮 <b>Sneha ke Games — Full Guide</b>\n\n"
+        f"✨ Tumhare bag me abhi <b>{_fmt_coins(e['coins'])}</b> coins hain\n\n"
+        "💰 <b>Coins kaise badhao</b>\n"
+        "• Mujhse baat karo — har message pe coins milte hain (chhupa rusta earning) ✨\n"
+        "• <code>/daily</code> — roz ka bonus 250+; streak jitna lamba, bonus utna bada (max 550/din) 🔥\n"
+        "• <code>/rob @naam</code> — kisi ke coins churao (group me, reply karke best). 40% safal, pakde gaye to 100-250 jurmana 🤥\n"
+        "• <code>/slots 50</code> — casino: do same = 2x, teen same = 6x, 👑👑👑 = 10x jackpot 🎰\n"
+        "• Streak aur level up hone pe bonus coins 🔥\n\n"
+        "🎯 <b>Aur kya hai</b>\n"
+        "• <code>/coins</code> — apna wallet, streak, rob record\n"
+        "• <code>/rich</code> — group ke Richest (status ke saath); neeche button se 🌍 All India Richest 😏\n"
+        "• <code>/lb</code> — chat leaderboard\n\n"
+        "⚠️ Rule: har game ka apna cooldown hai (rob 30 min, slots 10 sec) — jaldi-jaldi nahi chalega 😄",
+        parse_mode="HTML")
 
 
 # ============================================================
@@ -3113,25 +3278,17 @@ async def _handle_inner(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     is_standalone = not (msg.reply_to_message or mentioned or msg.forward_origin)
 
     if is_group:
+        # ==== GROUP GATING ====
+        # 1) mere msg pe slide tag / @BotUsername / "sneha" bulaya -> hamesha reply (16/min cap)
+        # 2) log apas me ek doosre ko tag karke baat kar rahe hain (bot ko nahi) -> full silent, NO ghusna
+        # 3) bina tag, bina mention ka random msg -> fatak se baat kare (chance + throttle, 10/min cap)
+        # DM: ye block sirf group ke liye hai, DM pehle jaisa hi free chat
         if other_mentions and not addressed:
-            return
-        if not await is_bot_admin(context, chat.id):
-            if addressed:
-                now_ts = time.time()
-                if now_ts >= admin_need_reply_cooldown.get(chat.id, 0):
-                    admin_need_reply_cooldown[chat.id] = now_ts + 300
-                    await safe_reply_text(
-                        update,
-                        '<tg-emoji emoji-id="5217614738917173774">🙏</tg-emoji> <b>Admin Rights Needed!</b>\n\n'
-                        'Mujhe admin do tabhi main naye members ka welcome kar paungi, '
-                        'aur aapke group ko fun, flirty &amp; alive banaungi! <tg-emoji emoji-id="5427161992811004191">☺️</tg-emoji>\n\n'
-                        '<i>Admin banao aur magic dekho!</i> <tg-emoji emoji-id="6143155267509948558">✨</tg-emoji>',
-                        parse_mode="HTML")
             return
         if is_standalone:
             if random.random() > GROUP_REPLY_CHANCE * group_throttle():
                 return
-            if chat_send_count(chat.id) >= 10:  # Telegram: group me ~20 msg/min hi; bina mention wale replies yahin rok do
+            if chat_send_count(chat.id) >= 10:
                 return
         elif not addressed:
             return
@@ -3192,7 +3349,7 @@ async def _handle_inner(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
                 get_ai_reply(clean_text, user_id, user.first_name or "dost", history, gap, extra_hint, chat.type == "private"),
                 existing_typing_task=typing_task)
             if not reply:
-                if chat.type == "private" and time.time() - _busy_notice_ts.get(user_id, 0) > 180:
+                if time.time() - _busy_notice_ts.get(user_id, 0) > 180:  # DM + group dono: silence se better ek cute line
                     _busy_notice_ts[user_id] = time.time()
                     await safe_reply_text(update, random.choice(BUSY_REPLIES))
                 return
@@ -3462,7 +3619,7 @@ BOT_COMMANDS = [
     ("start", "Start / welcome"), ("help", "Kya kya kar sakti hoon"), ("roast", "Mazedaar roast"),
     ("shayari", "Ek chhoti shayari"), ("joke", "Ek joke"), ("ship", "Couple meter"),
     ("truth", "Truth question"), ("dare", "Dare challenge"), ("kiss", "Kiss GIF"), ("slap", "Slap GIF"), ("hug", "Hug GIF"), ("crush", "Crush level check"), ("profile", "Sneha ke saath aapki dosti"), ("chatters", "Group ke top chatters"), ("couple", "Aaj ka couple"), ("new", "WordSeek game shuru"),
-    ("lb", "Leaderboard"), ("coins", "Aapke coins"), ("daily", "Roz ka coin bonus"), ("rob", "Kisi ke coins churao"), ("slots", "Coins casino"), ("rich", "Sabse ameer members"), ("memory", "Main tumhare baare me kya jaanti hoon"), ("forget", "Meri memory se data delete"),
+    ("lb", "Leaderboard"), ("coins", "Aapke coins"), ("daily", "Roz ka coin bonus"), ("rob", "Kisi ke coins churao"), ("slots", "Coins casino"), ("rich", "Sabse ameer members"), ("games", "Coins games kaise khelte hain"), ("memory", "Main tumhare baare me kya jaanti hoon"), ("forget", "Meri memory se data delete"),
 ]
 
 
@@ -3477,7 +3634,7 @@ def rss_mb() -> float:
 def prune_caches():
     """Din bhar badhne wali in-memory dicts ko saaf karo (free 512MB RAM me leak se bachne ke liye)."""
     now = time.time()
-    for d in (_cmd_cooldown, _act_cooldown, _busy_notice_ts, _last_db_seen, _last_voice_ts, _last_ask):
+    for d in (_cmd_cooldown, _act_cooldown, _busy_notice_ts, _last_db_seen, _last_voice_ts, _last_ask, _last_summary_run):
         for k in [k for k, v in d.items() if now - v > 86400]:
             d.pop(k, None)
     for uid in [u for u, e in _econ.items() if now - e.get("seen", 0) > 21600 and not e.get("dirty")]:
@@ -3535,7 +3692,7 @@ async def diag_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     for st in _nv_state.values():  # fresh nazar: purane dead/cooldown hata do
         st["dead"] = st["cool"] = 0.0
     results = await nv_probe_pool(force=True)
-    lines = [f"🔧 Diag | NVIDIA keys {len(NVIDIA_API_KEYS)} | catalog {len(_nv['catalog'])} models | DB {'OK' if DATABASE_URL else 'NAHI SET'}"]
+    lines = [f"🔧 Diag | NVIDIA keys {len(NVIDIA_API_KEYS)} | Gemini backup {len(GEMINI_API_KEYS)} | catalog {len(_nv['catalog'])} models | DB {'OK' if DATABASE_URL else 'NAHI SET'}"]
     lines += [_fmt_probe(x) for x in results] or ["(pool env NV_CHAT_MODELS se fix hai, test skip)"]
     lines += [f"\n💬 Chat pool: {', '.join(_nv['chat']) or 'KHALI ⚠️'}", f"⚡ Small: {', '.join(_nv['small']) or '-'}"]
     lines.append("🌐 External: " + (", ".join(f"{p['name']}={p['model']}" for p in _ext_providers) or "set nahi"))
@@ -3634,7 +3791,7 @@ async def models_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
 
 async def main() -> None:
-    logger.info(f"🚀 Sneha start | NVIDIA keys {len(NVIDIA_API_KEYS)} | pool size {NV_POOL_SIZE} | rpm/model {NV_RPM} | user cap {USER_DAILY_CAP}/din | group chance {GROUP_REPLY_CHANCE}")
+    logger.info(f"🚀 Sneha start | NVIDIA keys {len(NVIDIA_API_KEYS)} | Gemini backup keys {len(GEMINI_API_KEYS)} | pool size {NV_POOL_SIZE} | rpm/model {NV_RPM} | user cap {USER_DAILY_CAP}/din | group: random + tag/mention pe, apas ki baat pe silent")
     await adb(init_db)
     if DATABASE_URL:
         prev = await adb(get_heartbeat_db)
@@ -3662,12 +3819,13 @@ async def main() -> None:
                      ("hug", hug_command), ("pat", pat_command), ("crush", crush_command),
                      ("profile", profile_command), ("level", profile_command), ("chatters", chatters_command), ("couple", couple_command),
                      ("coins", coins_command), ("bal", coins_command), ("daily", daily_command), ("rob", rob_command),
-                     ("slots", slots_command), ("bet", slots_command), ("rich", rich_command),
+                     ("slots", slots_command), ("bet", slots_command), ("rich", rich_command), ("games", games_command),
                      ("wordseek", wordseek_help), ("new", wordseek_new), ("new4", wordseek_new4),
                      ("new5", wordseek_new5), ("new6", wordseek_new6), ("end", wordseek_end),
                      ("leaderboard", wordseek_lb), ("lb", wordseek_lb), ("top", wordseek_lb)]:
         application.add_handler(CommandHandler(name, fn))
 
+    application.add_handler(CallbackQueryHandler(rich_board_router, pattern=r"^rich:"))
     application.add_handler(CallbackQueryHandler(master_button_router))
     application.add_handler(MessageHandler(filters.StatusUpdate.NEW_CHAT_MEMBERS, new_member_welcome))
     application.add_handler(ChatMemberHandler(chat_member_welcome, ChatMemberHandler.CHAT_MEMBER))
