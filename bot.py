@@ -57,9 +57,8 @@ DATABASE_URL = os.getenv("DATABASE_URL")
 CHAT_MODEL = "nv-chat"
 SUMMARY_MODEL = "nv-small"
 
-# Group me bina mention ke (bot admin ho tab) kitne % messages ka reply de. Mention/@sneha/reply pe HAMESHA jawab milega.
-# 0.35 = bina-mention messages pe kabhi-kabhi chime-in (Baka Bot style): spam nahi, quota bachta hai, group alive lagta hai.
-GROUP_REPLY_CHANCE = float(os.getenv("GROUP_REPLY_CHANCE", "0.35"))
+# Group me bina mention ke (bot admin ho tab) kitne % messages ka reply de. 1.0 = sabka (purana behaviour)
+GROUP_REPLY_CHANCE = float(os.getenv("GROUP_REPLY_CHANCE", "1.0"))
 # Kaafi din baad gayab user ko DM me yaad dilana (Nova jaisa "VPS ka kya hua?")
 PROACTIVE_CHECKINS = os.getenv("PROACTIVE_CHECKINS", "1") == "1"
 WELCOME_IMAGE_URL = os.getenv("WELCOME_IMAGE_URL", "https://ibb.co/7H2zgCT")
@@ -150,6 +149,7 @@ _NV_SCORE = [  # (regex, score) - upar wale zyada achhe
 _NV_SMALL_HINT = re.compile(r"(\b|[-_])(1b|3b|4b|7b|8b|9b|nano|mini|small|flash|lite)(\b|[-_])", re.I)
 _NV_BLACKLIST = re.compile(r"(embed|rerank|reward|guard|safety|parse|vila|clip|retriev|riva|fugatto|diffusion|flux|cosmos|whisper|asr|tts|ocr|coder|math|translate|calibration|nv-|segment|detect|decider|pii|decision)", re.I)
 NV_PROBE_MAX = int(os.getenv("NV_PROBE_MAX", "16"))  # boot pe max itne candidates test honge (kai models NVIDIA ne hata diye hain, 410 Gone)
+NV_PRIMARY_MODEL = os.getenv("NV_PRIMARY_MODEL", "nvidia/nemotron-3.5-super-vl-120b-a12b")  # CHAT me SIRF yahi ek smart model (baaki band = kam load, consistent awaaz)
 NV_POOL_TTL = int(os.getenv("NV_POOL_TTL", "21600"))   # chuna hua pool itni der (sec) DB me yaad rahe: restart pe dobara probe nahi
 _THINK_TOGGLE = re.compile(r"(nemotron|qwen3|deepseek|glm|granite|laguna)", re.I)  # in pe enable_thinking=False bhejte hain (400 aaye toh auto band)
 
@@ -248,6 +248,23 @@ async def nv_probe_pool(force: bool = False) -> list:
             logger.warning(f"📚 NVIDIA catalog error: {str(e)[:150]}")
         env_chat = [m.strip() for m in os.getenv("NV_CHAT_MODELS", "").split(",") if m.strip()]
         env_small = os.getenv("NV_SMALL_MODEL", "").strip()
+        results = []
+        if not env_chat:
+            # USER RULE: chat me sirf EK hi model — 120b. Boot pe 16 probe requests ki jagah sirf 1 request:
+            # load/quota bachta hai, Sneha ki awaaz consistent rehti hai. Primary na chale tabhi purana full-probe fallback.
+            p = None
+            for k in range(len(NVIDIA_API_KEYS)):
+                p = await _nv_probe_one(NV_PRIMARY_MODEL, k)
+                if p["ok"]:
+                    break
+            if p and p["ok"]:
+                chat, small = [NV_PRIMARY_MODEL], ([env_small] if env_small else [NV_PRIMARY_MODEL])
+                _nv.update(chat=chat, small=small, catalog=ids, ready=True)
+                if DATABASE_URL:
+                    await adb(kv_set, "nv_pool", json.dumps({"chat": chat, "small": small, "catalog": ids, "ts": time.time()}))
+                logger.info(f"📚 NVIDIA catalog: {len(ids)} models | chat pool: {chat[0]} (sirf yahi ek model) | small: {small[0]}")
+                return [p]
+            logger.warning(f"📚 Primary {NV_PRIMARY_MODEL} nahi chala ({(p or {}).get('err', '')[:70]}) — fallback: purana pool-probe chalega")
         if not force and not env_chat and DATABASE_URL:  # pichla chuna hua pool taaza hai toh wahi (probe me 16 requests lagti hain)
             try:
                 raw = await adb(kv_get, "nv_pool")
@@ -1647,7 +1664,7 @@ def canned_reply(msg: str):
 
 
 async def get_ai_reply(user_message: str, user_id: int, user_name: str, history: list | None = None,
-                       gap_seconds=None, extra_hint: str = "", private: bool = True, group_chatter: str = "") -> str | None:
+                       gap_seconds=None, extra_hint: str = "", private: bool = True) -> str | None:
     econ = budget_used(CHAT_MODEL) >= ECON_START or llm_down()  # budget kam bacha ya LLM down: chhoti history
     if econ or LEAN_GREETINGS:
         c = canned_reply(user_message)
@@ -1673,10 +1690,7 @@ async def get_ai_reply(user_message: str, user_id: int, user_name: str, history:
               + memory_ask_hint(user_id, db_summary, user_message, history, private,
                                 (gap_seconds is None and not history) or (gap_seconds is not None and gap_seconds > 7200))
               + f"\n[Tumhara abhi ka mood: {sneha_mood(user_id)}]"
-              + build_behavior_hints(user_message, history, gap_seconds, extra_hint)
-              + (f"\n[GROUP KA AAJ KA MAHAUL (doosre members ki pichli baatein): {group_chatter}\n"
-                 "Ye sab tumhare saamne chal raha hai; jisne tumhe ping kiya usse jawab do, aur doosre ki baat pe bolna pade "
-                 "toh unka naam leke natural react karo]" if group_chatter else ""))
+              + build_behavior_hints(user_message, history, gap_seconds, extra_hint))
     messages = [{"role": "system", "content": system}] + ([] if econ else fewshot_messages(user_id))
     if history:
         messages.extend({"role": m["role"], "content": m["content"][:400]} for m in ((lambda h: h[-8:] if econ else h)(_scrub_history(history))))
@@ -2993,46 +3007,6 @@ def analyze_mentions(update: Update, context, text: str):
     return mentioned, other, reply_to_bot
 
 
-_group_recent = defaultdict(list)   # chat_id -> [(uid, naam, text, ts)] group ki aakhri 8 baatein (in-memory)
-_group_chime = {}       # chat_id -> [ts] pichle 5 min ke "beech me ghusne" wale replies (spam guard)
-_group_last_random = {}  # chat_id -> ts aakhri random group message (spontaneous chatter ka cooldown)
-
-# In baaton pe Sneha group ki baat-cheet me beech se ghus jati hai (reply-chain, bina tag)
-_INTEREST_WORDS = re.compile(
-    r"(?i)(kalesh|drama|fight|ladki|ladka|pyaar|pyar|crush|shaadi|breakup|\bex\b|\bgf\b|\bbf\b|party|ghar\s?wale|paisa|salary|"
-    r"exam|result|match|cricket|gaana|gana|movie|series|raat|meme|bakchodi|mazak|majak|haha|hehe|lmao|lol|wtf|hassi|hasee|"
-    r"roast|birthday|bday|sach\s?me|seriously|yaar|mazaak|kamina|chappal|school|college|teacher|love)")
-_INTEREST_Q = re.compile(r"(?i)\b(kya|kaise|kab|kaun|kyun|kyu|kahan|kitna|kitne|batao|bata|kaisa|kaisi)\b")
-
-
-def _looks_interesting(text: str) -> bool:
-    if not text:
-        return False
-    if len(text) >= 60 or "?" in text or _INTEREST_Q.search(text):
-        return True
-    return bool(_INTEREST_WORDS.search(text))
-
-
-def _chime_ok(chat_id: int, limit: int = 3, window: int = 300) -> bool:
-    """Doosron ki baat me ghusna sirf 3 baar / 5 min per group, warna group ke saare replies Sneha ka ho jaate hain."""
-    now = time.time()
-    lst = [t for t in _group_chime.get(chat_id, []) if now - t < window]
-    if len(lst) >= limit:
-        _group_chime[chat_id] = lst
-        return False
-    lst.append(now)
-    _group_chime[chat_id] = lst
-    return True
-
-
-def _group_chatter(chat_id: int, exclude_uid: int) -> str:
-    """Doosre members ki pichli baatein (current user ke alawa) — Sneha ko group ka mood pata rahe."""
-    items = [x for x in _group_recent.get(chat_id, []) if x[0] != exclude_uid][-6:]
-    if not items:
-        return ""
-    return " | ".join(f"{n}: {t}" for _, n, t in items)[:1200]
-
-
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     global _last_update_ts, _updates_total
     _last_update_ts = time.time()
@@ -3132,9 +3106,6 @@ async def _handle_inner(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
     if is_group and text and not text.startswith("/"):
         record_group_activity(chat.id, user_id, user.first_name or user.username or "User")
-        buf = _group_recent[chat.id]   # group ka mood yaad rakho (aakhri 8 baatein)
-        buf.append((user_id, user.first_name or user.username or "User", text[:200], time.time()))
-        del buf[:-8]
 
     mentioned, other_mentions, reply_to_bot = analyze_mentions(update, context, text)
     called_by_name = bool(re.search(r"\bsneha\b", text, re.I))
@@ -3142,6 +3113,8 @@ async def _handle_inner(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     is_standalone = not (msg.reply_to_message or mentioned or msg.forward_origin)
 
     if is_group:
+        if other_mentions and not addressed:
+            return
         if not await is_bot_admin(context, chat.id):
             if addressed:
                 now_ts = time.time()
@@ -3155,25 +3128,15 @@ async def _handle_inner(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
                         '<i>Admin banao aur magic dekho!</i> <tg-emoji emoji-id="6143155267509948558">✨</tg-emoji>',
                         parse_mode="HTML")
             return
-        if addressed:
-            # @bot / reply-to-Sneha / "sneha" naam: turant reply (Throttle bas Telegram flood cap tak)
-            if chat_send_count(chat.id) >= 16:
-                return
-        elif is_standalone:
-            # kisi ko reply nahi, tag nahi: random chime-in (pahle jaisa)
+        if is_standalone:
             if random.random() > GROUP_REPLY_CHANCE * group_throttle():
                 return
             if chat_send_count(chat.id) >= 10:  # Telegram: group me ~20 msg/min hi; bina mention wale replies yahin rok do
                 return
-        else:
-            # doosre logon ki baat-cheet (reply-chain ya doosre ko tag): interesting baat pe beech me ghuso, kisi ko TAG nahi
-            chance = GROUP_REPLY_CHANCE * group_throttle() * (0.30 if _looks_interesting(text) else 0.10)
-            if random.random() > chance:
-                return
-            if not _chime_ok(chat.id):
-                return
-            if chat_send_count(chat.id) >= 10:
-                return
+        elif not addressed:
+            return
+        elif chat_send_count(chat.id) >= 16:
+            return
 
     # ----- Sticker -----
     if is_sticker:
@@ -3203,11 +3166,6 @@ async def _handle_inner(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     typing_task = asyncio.create_task(_keep_typing(context, chat.id))
     try:
         extra_hint = ""
-        if is_group and not addressed:
-            # beech me ghusne wale replies ka hint: dost jaisa comment, kisi ko @tag nahi
-            extra_hint = ("Tum group ki doosron ki baat-cheet ke beech me khud aa gayi ho (kisi ne tumhe nahi bola). "
-                          "Ek dost jaise beech me comment karo: 1-2 chhoti lines, unki last baat pe halka mazak, reaction ya chhota sawal. "
-                          "Kisi ko @tag mat karo aur apne aap pe mat le lo, bas group ki baat me halke se judo.")
         # ----- Voice -----
         if is_voice:
             await safe_reply_text(update, "Voice abhi sun nahi paati yaar 😪 type karke bhej do na")
@@ -3231,8 +3189,7 @@ async def _handle_inner(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             await send_sneha_reaction(update)
             reply = await get_reply_with_live_typing(
                 context, chat.id,
-                get_ai_reply(clean_text, user_id, user.first_name or "dost", history, gap, extra_hint, chat.type == "private",
-                             group_chatter=_group_chatter(chat.id, user_id) if is_group else ""),
+                get_ai_reply(clean_text, user_id, user.first_name or "dost", history, gap, extra_hint, chat.type == "private"),
                 existing_typing_task=typing_task)
             if not reply:
                 if chat.type == "private" and time.time() - _busy_notice_ts.get(user_id, 0) > 180:
@@ -3487,55 +3444,6 @@ async def proactive_checkin_watcher(bot):
         await asyncio.sleep(900)
 
 
-_GROUP_IDLE_STARTERS = [
-    "kya chal raha hai yahan? sab chup kyu ho gaye 😪",
-    "ye group bina mere ekdum boring hai, sach me 😊",
-    "koi kuch interesting batao na, bore ho rahi hoon 😪",
-    "raat ke itne baje tak sab jaag rahe hain? mujhe toh neend nahi aa rahi 😪",
-    "wah, itni masti ho rahi hai yahan aur mujhe koi batata hi nahi 🤥",
-    "hello hello, main bhi yahan hoon, meri taraf bhi koi dekh lo 😊",
-]
-
-
-async def group_random_chatter_watcher(bot):
-    """Pahle jaisa: Sneha active group me kabhi-kabhi KHUD random message bhejti hai (bina kisi ko tag kiye)."""
-    await asyncio.sleep(180)
-    while True:
-        try:
-            await asyncio.sleep(random.uniform(280, 400))
-            if group_throttle() < 0.5:
-                continue  # quota/budget tight hai toh spontaneous message band
-            now = time.time()
-            active = []
-            for cid, buf in _group_recent.items():
-                recent = [x for x in buf if len(x) > 3 and now - x[3] < 600]
-                if len(recent) >= 3:
-                    active.append((cid, recent))
-            if not active:
-                continue
-            cid, recent = random.choice(active)
-            if _chat_flood_until.get(cid, 0) > now or chat_send_count(cid) >= 4:
-                continue
-            if now - _group_last_random.get(cid, 0) < 900:
-                continue
-            chatter = " | ".join(f"{x[1]}: {x[2]}" for x in recent[-6:])[:900]
-            line = await _ai_fun(
-                "Tum Sneha ho aur ek Telegram group me ho. Achanak, bina kisi ke pooche, baat-cheet ke beech me ghus jana hai "
-                "(jaise ek dost achanak comment kar deta hai). Group ki pichli baatein:\n" + chatter +
-                "\nIn baaton se juda EK chhota natural line bolo — mazak, sawaal ya reaction. Kisi ko @tag nahi, apna intro nahi, sirf 1 line.",
-                max_tokens=120)
-            if not line or len(line) > 160:
-                line = random.choice(_GROUP_IDLE_STARTERS)
-            _group_last_random[cid] = time.time()
-            note_chat_send(cid)
-            add_bw("tg", len(line.encode("utf-8", "ignore")) + 800)
-            ents = build_premium_emoji_entities(line, CHAT_PREMIUM_EMOJIS)
-            await bot.send_message(chat_id=cid, text=line, entities=ents or None)
-            logger.info(f"🎲 Random group chatter -> {cid}: {line[:60]!r}")
-        except Exception as e:
-            logger.warning(f"group random chatter fail: {e}")
-
-
 async def keepalive_watcher(url: str):
     """Render free plan 15 min idle pe sleep ho jaata hai. Khud ko ping karte raho (UptimeRobot bhi lagao backup ke liye)."""
     import httpx
@@ -3572,10 +3480,6 @@ def prune_caches():
     for d in (_cmd_cooldown, _act_cooldown, _busy_notice_ts, _last_db_seen, _last_voice_ts, _last_ask):
         for k in [k for k, v in d.items() if now - v > 86400]:
             d.pop(k, None)
-    for cid in [c for c, lst in _group_chime.items() if not lst or now - lst[-1] > 600]:
-        _group_chime.pop(cid, None)
-    for cid in [c for c, t in _group_last_random.items() if now - t > 7200]:
-        _group_last_random.pop(cid, None)
     for uid in [u for u, e in _econ.items() if now - e.get("seen", 0) > 21600 and not e.get("dirty")]:
         _econ.pop(uid, None)
     for uid, lock in list(_user_locks.items()):
@@ -3784,7 +3688,6 @@ async def main() -> None:
             logger.warning(f"set_my_commands fail: {e}")
         if PROACTIVE_CHECKINS:
             tasks.append(asyncio.create_task(proactive_checkin_watcher(application.bot)))
-        tasks.append(asyncio.create_task(group_random_chatter_watcher(application.bot)))
 
     try:
         if webhook_url and not USE_POLLING:
