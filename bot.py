@@ -1584,7 +1584,7 @@ def _load_ext_providers() -> list:
             out.append({"name": pre, "base": base, "key": key, "model": model,
                         "rpm": int(os.getenv(f"{pre}_RPM", "25")), "next": 0.0, "cool": 0.0})
     # Gemini backup: NV/EXT sab fail hone ke BAAD hi ek-ek key try hoti hai (Google ka OpenAI-compatible endpoint)
-    gmodel = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip() or "gemini-2.5-flash"
+    gmodel = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite"  # free tier ab sirf Flash-Lite deta hai (2.5-flash deprecated)
     for i, k in enumerate(GEMINI_API_KEYS):
         out.append({"name": f"Gemini{i + 1}", "base": "https://generativelanguage.googleapis.com/v1beta/openai",
                     "key": k, "model": gmodel, "rpm": int(os.getenv("GEMINI_RPM", "10")), "next": 0.0, "cool": 0.0})
@@ -3885,7 +3885,15 @@ async def main() -> None:
 
             app = Starlette(routes=[Route("/", health, methods=["GET", "HEAD"]),
                                     Route("/webhook", tg_webhook, methods=["POST"])])
-            await application.initialize()
+            for attempt in range(6):  # Render start pe network spool slow hota hai: get_me ka ek transient fail poora crash bana deta tha
+                try:
+                    await application.initialize()
+                    break
+                except Exception as e:
+                    if attempt == 5:
+                        raise
+                    logger.warning(f"⏳ initialize fail ({attempt + 1}/6): {e} — 5s me dobara")
+                    await asyncio.sleep(5)
             await application.start()
             # Downtime ke baad bada backlog ho toh startup pe hi saaf kar do (wo sab purane hain, 3 min se upar wale ignore hote hi hain)
             drop = False
@@ -3952,7 +3960,15 @@ async def main() -> None:
                                                     host="0.0.0.0", port=port, log_level="warning"))
                 tasks.append(asyncio.create_task(srv.serve()))
                 tasks.append(asyncio.create_task(keepalive_watcher(webhook_url)))
-            await application.initialize()
+            for attempt in range(6):  # Render start pe network spool slow hota hai: get_me ka ek transient fail poora crash bana deta tha
+                try:
+                    await application.initialize()
+                    break
+                except Exception as e:
+                    if attempt == 5:
+                        raise
+                    logger.warning(f"⏳ initialize fail ({attempt + 1}/6): {e} — 5s me dobara")
+                    await asyncio.sleep(5)
             await application.bot.delete_webhook(drop_pending_updates=True)
             await application.start()
             await application.updater.start_polling(drop_pending_updates=True, allowed_updates=allowed)
