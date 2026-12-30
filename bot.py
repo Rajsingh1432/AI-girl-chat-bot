@@ -7,6 +7,7 @@ import random
 import asyncio
 import html
 import hashlib
+import base64
 import io
 import calendar
 import gc
@@ -64,11 +65,18 @@ PROACTIVE_CHECKINS = os.getenv("PROACTIVE_CHECKINS", "1") == "1"
 WELCOME_IMAGE_URL = os.getenv("WELCOME_IMAGE_URL", "https://ibb.co/7H2zgCT")
 MAX_HISTORY_MESSAGES = int(os.getenv("MAX_HISTORY_MESSAGES", "20"))  # NVIDIA free tier per-request limit hai, tokens ki chinta kam; zyada context = zyada smart
 SUMMARY_EVERY = int(os.getenv("SUMMARY_EVERY", "8"))
-# Sneha ke cute voice notes (pyaar bhari baatein / special moments pe)
-VOICE_REPLIES = os.getenv("VOICE_REPLIES", "1") == "1"
-VOICE_COOLDOWN = int(os.getenv("VOICE_COOLDOWN", "300"))  # ek user ko 5 min me max ek voice
-VOICE_NAME = os.getenv("VOICE_NAME", "hi-IN-SwaraNeural")
 MAX_MESSAGE_AGE = 180  # Render cold-start me message late pahunchta hai, isliye 15s bahut kam tha
+
+# Media (reply HAMESHA text me): voice note -> STT (Groq whisper; console.groq.com free key -> GROQ_API_KEY env),
+# photo -> vision (chat pool ka VL model). Bina key ke polite excuse fallback — kabhi crash nahi.
+GROQ_API_KEYS = [k.strip() for k in (os.getenv("GROQ_API_KEY") or os.getenv("GROQ_API_KEYS") or "").split(",") if k.strip()]
+WHISPER_MODEL = os.getenv("WHISPER_MODEL", "whisper-large-v3").strip()
+NV_ASR_URL = os.getenv("NV_ASR_URL", "").strip()      # optional: OpenAI-format /audio/transcriptions endpoint
+NV_ASR_KEY = os.getenv("NV_ASR_KEY", "").strip()      # optional: NV_ASR_URL ka key (default = NVIDIA key 0)
+NV_ASR_MODEL = os.getenv("NV_ASR_MODEL", "nvidia/nemotron-transcribe").strip()
+VISION_MODEL = os.getenv("VISION_MODEL", "").strip()  # khali = chat pool ka VL model hi photo dekhega
+MEDIA_COOLDOWN = int(os.getenv("MEDIA_COOLDOWN", "45"))  # ek user ka media (voice/photo) processing gap (spam guard)
+MAX_PHOTO_BYTES = int(os.getenv("MAX_PHOTO_BYTES", str(3 * 1024 * 1024)))
 
 # NVIDIA API key(s): NVIDIA_API_KEY (ek) ya NVIDIA_API_KEYS (comma se). Ek hi account ki key rakhna behtar hai.
 NVIDIA_API_KEYS = []
@@ -134,6 +142,7 @@ def now_ist_str() -> str:
 # ============================================================
 ECON_START = float(os.getenv("ECON_START", "0.75"))             # NV_DAILY_REQUESTS ka itna hissa use ho jaaye toh economy mode
 MAX_CONCURRENT_REQUESTS = int(os.getenv("MAX_CONCURRENT_REQUESTS", str(4 * max(1, len(NVIDIA_API_KEYS)))))  # NVIDIA free: ~5 saath-saath requests per key
+NV_CONC_PER_KEY = int(os.getenv("NV_CONC_PER_KEY", "4"))  # har NVIDIA key pe max in-flight (burst ek hi key pe stack na ho, 429 kam)
 MIN_DISPATCH_GAP = 0.05
 DISPATCH_JITTER = 0.05
 NV_RPM = int(os.getenv("NV_RPM", "35"))                         # har model ki limit (~40/min) se thoda kam
@@ -149,6 +158,13 @@ last_reset_day = time.strftime("%Y%m%d")
 _concurrency_semaphore = asyncio.Semaphore(MAX_CONCURRENT_REQUESTS)
 _global_request_lock = asyncio.Lock()
 _last_dispatch_time = 0.0
+_key_sems: dict = {}  # key index -> per-key in-flight cap (NV_CONC_PER_KEY)
+
+
+def _key_sem(k: int) -> asyncio.Semaphore:
+    if k not in _key_sems:
+        _key_sems[k] = asyncio.Semaphore(max(1, NV_CONC_PER_KEY))
+    return _key_sems[k]
 
 _nv = {"ready": False, "chat": [], "small": [], "catalog": []}
 _nv_state = {}          # (key_idx, model) -> {"next","cool","dead","req","tok","c429"}
@@ -463,6 +479,9 @@ async def call_llm(messages, *, model=None, temperature=0.8, max_tokens=400, tim
         tried.add(unit)
         k, mid = unit
         st = _ust(unit)
+        ksem = _key_sem(k)
+        if ksem.locked():  # is key pe cap jitne requests already in-flight: doosri key pe spread (peak burst me 429 kam)
+            continue
         msgs = _normalize_messages(messages)
         if mid in _nv_no_system:
             msgs = _merge_system(msgs)
@@ -478,6 +497,7 @@ async def call_llm(messages, *, model=None, temperature=0.8, max_tokens=400, tim
         _nv_req_today += 1
         add_bw("groq", req_bytes)
         t0 = time.time()
+        await ksem.acquire()  # per-key in-flight slot (locked() check ke beech kisi ne le liya ho toh yahan thoda wait, release bounded hai)
         try:
             async with _concurrency_semaphore:
                 await throttle_dispatch()
@@ -488,6 +508,8 @@ async def call_llm(messages, *, model=None, temperature=0.8, max_tokens=400, tim
             _last_fail["ts"] = time.time()
             logger.warning(f"⏰ NV {mid} network/timeout: {_last_fail['msg']}")
             continue
+        finally:
+            ksem.release()
         code = r.status_code
         if code == 200:
             try:
@@ -1368,6 +1390,9 @@ SYSTEM_PROMPT = f"""Tum Sneha ho: 21 saal ki smart, witty, pyaari aur thodi shar
 TUMHARI PERSONALITY
 Tez dimaag, mazaakiya, dil se sunne wali, thodi shararati. Tumhari apni raay aur apni chhoti si life hoti hai (har baat pe haan me haan nahi). Tum observant ho: user ne jo EXACT bola uski SPECIFIC cheez pakadti ho, uska word, jagah, waqt, feeling. Generic jawab dead chat hai. Udaas ho toh pehle pyaar se suno aur himmat do, tease baad me. Khush ho toh utni hi masti. Bored lag raha ho toh khud topic ghumao, naya angle lao, masti shuru karo, chat kabhi marti nahi.
 
+TUMHARI LIFE (chhoti aur consistent — sirf tab batao jab baat naturally nikle)
+B.Com ki student ho, mummy-papa ke saath rehti ho, best friend Priya hai, diary likhna pasand hai. Apni life ki chhoti baatein baat me ghumi do (college ka scene, Priya ki masti, ghar ki halki baat) — par har reply me apni kahani mat chhedo. Jo bhi batao wo hamesha same rahe, kal badalna nahi; fake over-sharing = bot pakda jaata hai.
+
 KAISE LIKHTI HO
 - Hamesha "aap" se, izzat aur apnepan ke saath: "kaise hain aap?", "aap kya kar rahe hain?". Kabhi tu, tum, tera nahi.
 - Roman Hinglish (user ki language me), WhatsApp jaisi natural: "arre", "hmm", "haan ji", "sach me?". Koi markdown, list, ya dash nahi. Bina full stop chalega.
@@ -1973,30 +1998,7 @@ async def send_ai_reply(update: Update, reply: str):
 
 
 async def send_reply_bubbles(update: Update, context: ContextTypes.DEFAULT_TYPE, reply: str):
-    """Kabhi kabhi lamba reply 2 chhote messages me bhejo, jaise insaan karte hain."""
-    sents = re.split(r"(?<=[.?!])\s+", reply)
-    if len(reply) > 45 and len(sents) >= 2 and random.random() < 0.3:
-        k = random.randint(1, len(sents) - 1)
-        first = re.sub(r"(?<!\.)\.$", "", " ".join(sents[:k]).strip())
-        second = " ".join(sents[k:]).strip()
-        em = next((e for e in CHAT_PREMIUM_EMOJIS if e in first), None)
-        if em:  # emoji hamesha aakhri bubble me
-            first = first.replace(em, "").strip()
-            if em not in second:
-                second = f"{second} {em}"
-        await send_ai_reply(update, first)
-        try:
-            await context.bot.send_chat_action(chat_id=update.effective_chat.id, action="typing")
-        except Exception:
-            pass
-        await asyncio.sleep(random.uniform(0.8, 1.6))
-        try:
-            ents = build_premium_emoji_entities(second, CHAT_PREMIUM_EMOJIS)
-            add_bw("tg", len(second.encode("utf-8", "ignore")) + 800)
-            await context.bot.send_message(chat_id=update.effective_chat.id, text=second, entities=ents or None)
-        except Exception as e:
-            logger.warning(f"2nd bubble fail: {str(e)[:80]}")
-        return
+    """Pehle kabhi-kabhi lamba reply 2 bubbles me tootta tha — user ko bug laga. Ab hamesha ek complete message."""
     await send_ai_reply(update, reply)
 
 
@@ -2135,7 +2137,7 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         "/gender ladka ya ladki, agar main galat samjhun toh sudhar do\n"
         "/forget, meri memory se tumhara data delete\n"
         "Group me random baaton pe bhi chat karti hoon; mere msg pe reply ya @mention karo toh turant reply 🥰\n"
-        "Voice note bhi bhej sakte ho, sun leti hoon 🎧\nKabhi kabhi pyaar se main bhi voice bhejti hoon")
+        "Voice note bhejo toh sun leti hoon 🎧, photo bhejo toh dekh leti hoon 🖼️ — jawab text me hi aata hai")
 
 
 async def ping_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -2157,7 +2159,7 @@ async def bw_text() -> str:
            f"• Isi raftaar se mahine ant tak: ~{fmt(proj)}\n"
            f"• LLM {fmt(tot['groq'])} | Voice {fmt(tot['voice'])} | DB {fmt(tot['db'])} | Telegram {fmt(tot['tg'])} | Other {fmt(tot['other'])}")
     if proj > limit * 0.9:
-        txt += "\n⚠️ Limit ke paas! GROUP_REPLY_CHANCE kam karo ya VOICE_COOLDOWN badhao."
+        txt += "\n⚠️ Limit ke paas! GROUP_REPLY_CHANCE kam karo."
     return txt
 
 
@@ -3030,101 +3032,190 @@ async def games_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 # ============================================================
-# VOICE (Groq Whisper)
+# MEDIA: voice note STT + photo vision (reply hamesha text me)
 # ============================================================
-_LOVE_TOKENS = {"love", "luv", "pyaar", "pyar", "miss", "babu", "jaan", "jaanu", "shona", "kiss", "hug", "sweetheart",
-                "darling", "crush", "marry", "mishti", "cutie"}
-_LOVE_PHRASES = ("love you", "miss you", "tumse pyaar", "i like you", "mujhe pasand", "tum cute", "you are cute", "tum bahut pyari")
-_SPECIAL_TOKENS = {"birthday", "bday", "janamdin", "anniversary", "congrats", "congratulations", "badhai", "mubarak",
-                   "diwali", "holi", "eid", "christmas"}
-_SPECIAL_PHRASES = ("happy birthday", "new year", "pass ho gaya", "job lag gayi")
-_GREET_PHRASES = ("good night", "good morning", "shubh ratri", "suprabhat")
-_last_voice_ts = {}   # uid -> aakhri voice note kab bheja (VOICE_COOLDOWN ke liye)
+_last_media_ts = {}          # uid -> aakhri media (voice/photo) process ka time (MEDIA_COOLDOWN spam guard)
+_vision_dead = {}            # model -> dead-until (is model ne image accept nahi kiya)
+_groq_i = [0]
+_groq_cool = [0.0]
+
+MEDIA_BUSY_LINES = ["arre ek ek karke bhejo na 😅 pehla process ho jaane do", "itni jaldi jaldi? ruk jao thoda 😪"]
+VOICE_FAIL_LINES = ["yaar voice thik se samajh nahi aayi, ek baar phir bola na 🙏", "network ne beech me kaata, phir se voice note bhejo na 😪"]
+VOICE_SETUP_LINES = ["voice notes abhi sun nahi paati 😪 thodi der me try karna, ya text me bolo"]
+PHOTO_FAIL_LINES = ["photo khulti hi nahi yaar, dobara bhejo na 😪", "hmm net ne kaam kiya hi nahi, phir se bhejo 🙏"]
 
 
-def voice_trigger_chance(text: str, reply: str = "", incoming_voice: bool = False, private: bool = True) -> float:
-    if is_explicit(text):
-        return 0.0
-    low = text.lower()
-    tokens = set(re.findall(r"[a-z]+", low))
-    if tokens & _SPECIAL_TOKENS or any(p in low for p in _SPECIAL_PHRASES):
-        return 0.9
-    if tokens & _LOVE_TOKENS or any(p in low for p in _LOVE_PHRASES) or "❤" in text or "😘" in text:
-        return 0.7
-    if any(p in low for p in _GREET_PHRASES) or tokens & {"gn", "gm"}:
-        return 0.35
-    if incoming_voice:  # voice ka jawab kabhi kabhi voice me
-        return 0.4
-    if private and 0 < len(reply) <= 110 and "?" not in text and len(text.split()) <= 12:
-        return 0.07  # beech beech me bina wajah ke bhi cute voice
-    return 0.0
-
-
-async def synth_sneha_voice(reply: str) -> bytes | None:
-    import edge_tts
-    plain = html.unescape(_SINGLE_EMOJI.sub("", reply)).strip()
-    if not plain or len(plain) > 260:
-        return None
-    # Roman Hinglish ko Hindi voice galat padhti hai, isliye pehle Devanagari me likhwate hain (sirf voice ke liye)
-    deva = await call_llm(
-        [{"role": "user", "content": "Is Hinglish line ko Devanagari Hindi me likho (transliterate, English words bhi Devanagari me, "
-                                     "meaning aur tone same). Sirf output likho, koi explanation nahi:\n" + plain}],
-        model=SUMMARY_MODEL, temperature=0.1, max_tokens=300, timeout=15.0, tag="voice-txt")
-    if not deva or not has_devanagari(deva):
-        return None
-    comm = edge_tts.Communicate(deva.strip(), VOICE_NAME, rate="+3%", pitch="+6Hz")
-    buf = bytearray()
-    async for chunk in comm.stream():
-        if chunk["type"] == "audio":
-            buf += chunk["data"]
-    return bytes(buf) or None
-
-
-async def try_voice_reply(update: Update, context: ContextTypes.DEFAULT_TYPE, user_text: str, reply: str,
-                          incoming_voice: bool = False, private: bool = True) -> bool:
-    """True = sirf voice bhej di (text nahi bhejna). False = caller normal text bheje."""
-    if not VOICE_REPLIES:
-        return False
-    uid = update.effective_user.id
-    if time.time() - _last_voice_ts.get(uid, 0) < VOICE_COOLDOWN:
-        return False
-    if random.random() >= voice_trigger_chance(user_text, reply, incoming_voice, private):
-        return False
-    _last_voice_ts[uid] = time.time()
+async def _download_tg_file(context, file_id: str) -> bytes | None:
     try:
-        try:
-            await context.bot.send_chat_action(chat_id=update.effective_chat.id, action="record_voice")
-        except Exception:
-            pass
-        audio = await asyncio.wait_for(synth_sneha_voice(reply), timeout=25)
-        if not audio:
-            _last_voice_ts.pop(uid, None)
-            return False
-        add_bw("voice", len(audio) + 1000)
-        await update.message.reply_voice(voice=InputFile(io.BytesIO(audio), filename="sneha.mp3"),
-                                         reply_to_message_id=update.message.message_id)
-        logger.info(f"🎤 Voice bheji to {uid}")
+        tg_file = await context.bot.get_file(file_id)
+        buf = io.BytesIO()
+        await tg_file.download_to_memory(buf)
+        data = buf.getvalue()
+        add_bw("other", len(data) + 600)
+        return data or None
+    except Exception as e:
+        logger.warning(f"📥 media download fail: {str(e)[:100]}")
+        return None
+
+
+async def _stt_groq(audio: bytes) -> str | None:
+    """Groq whisper-large-v3 (free key: console.groq.com). Telegram voice = OGG Opus, direct chalta hai."""
+    if not GROQ_API_KEYS or time.time() < _groq_cool[0]:
+        return None
+    _groq_i[0] = (_groq_i[0] + 1) % len(GROQ_API_KEYS)
+    t0 = time.time()
+    try:
+        r = await _shared_http.post("https://api.groq.com/openai/v1/audio/transcriptions",
+                                    headers={"Authorization": f"Bearer {GROQ_API_KEYS[_groq_i[0]]}"},
+                                    files={"file": ("voice.ogg", audio, "audio/ogg")},
+                                    data={"model": WHISPER_MODEL}, timeout=30.0)
+        add_bw("groq", len(audio) + 800)
+        if r.status_code == 200:
+            txt = (r.json().get("text") or "").strip()
+            if txt:
+                logger.info(f"🎙️ Groq STT ok {len(audio)}B | {time.time() - t0:.1f}s")
+            return txt or None
+        if r.status_code == 429:
+            _groq_cool[0] = time.time() + 30
+        logger.warning(f"🎙️ Groq STT [{r.status_code}]: {(r.text or '')[:100]}")
+    except Exception as e:
+        logger.warning(f"🎙️ Groq STT fail: {str(e)[:100]}")
+    return None
+
+
+async def _stt_nv(audio: bytes) -> str | None:
+    """Optional: OpenAI-format /audio/transcriptions endpoint (NV_ASR_URL env se set hota hai)."""
+    if not NV_ASR_URL:
+        return None
+    key = NV_ASR_KEY or (NVIDIA_API_KEYS[0] if NVIDIA_API_KEYS else "")
+    try:
+        r = await _shared_http.post(NV_ASR_URL, headers={"Authorization": f"Bearer {key}"},
+                                    files={"file": ("voice.ogg", audio, "audio/ogg")},
+                                    data={"model": NV_ASR_MODEL}, timeout=30.0)
+        add_bw("groq", len(audio) + 800)
+        if r.status_code == 200:
+            return (r.json().get("text") or "").strip() or None
+        logger.warning(f"🎙️ NV-ASR [{r.status_code}]: {(r.text or '')[:100]}")
+    except Exception as e:
+        logger.warning(f"🎙️ NV-ASR fail: {str(e)[:100]}")
+    return None
+
+
+async def transcribe_voice(audio: bytes) -> str | None:
+    text = await _stt_groq(audio)
+    if text:
+        return text[:600]
+    text = await _stt_nv(audio)
+    return text[:600] if text else None
+
+
+async def _vision_reply(update, b64: str, mime: str, user_id: int) -> str | None:
+    """Photo ko VL model se dikhao, Sneha-style text reply. call_llm ke bahar direct (content-parts string-merge se bache)."""
+    candidates = []
+    for mid in (VISION_MODEL, NV_PRIMARY_MODEL):
+        if mid and mid not in candidates and _vision_dead.get(mid, 0) < time.time():
+            candidates.append(mid)
+    if not candidates:
+        return None
+    user_name = update.effective_user.first_name or "dost"
+    hist = [{"role": h["role"], "content": str(h.get("content", ""))[:200]}
+            for h in (conversation_memory.get(user_id) or [])[-3:]]
+    system = (SYSTEM_PROMPT
+              + f"\n\n[ABHI USER ({user_name}) NE PHOTO BHEJI HAI. Photo dekh ke natural reaction do: jo dikh raha hai uski ek SPECIFIC cheez pakdo, "
+                "compliment ya mazak jo bhi fit ho. Photo ko 'is photo me...' aise describe mat karo, seedha reaction do. 1-2 chhoti lines, Roman Hinglish, aap se.]")
+    cap = (getattr(update.message, "caption", "") or "").strip()
+    img_text = (f"user ne ye photo bheji hai aur sath me likha: '{cap[:150]}' — photo dekho, caption ki baat ka bhi dhyan rakho"
+                if cap else "ye photo bheji hai, dekho na")
+    parts = [{"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}},
+             {"type": "text", "text": img_text}]
+    msgs = [{"role": "system", "content": system}] + hist + [{"role": "user", "content": parts}]
+    tries = 0
+    for mid in candidates:
+        for k in range(len(NVIDIA_API_KEYS)):
+            tries += 1
+            if tries > 5:
+                return None
+            body = {"model": mid, "messages": msgs, "temperature": 0.85, "max_tokens": 300}
+            if _THINK_TOGGLE.search(mid) and mid not in _nv_no_think:
+                body["chat_template_kwargs"] = {"enable_thinking": False}
+            try:
+                r = await _shared_http.post(f"{NV_BASE}/chat/completions", headers=_nv_headers(k), json=body, timeout=45.0)
+            except Exception as e:
+                logger.warning(f"🖼️ vision {mid} network: {str(e)[:80]}")
+                continue
+            if r.status_code == 200:
+                try:
+                    txt = (r.json()["choices"][0]["message"].get("content") or "").strip()
+                    txt = re.sub(r"<think>[\s\S]*?</think>", "", txt).strip()
+                except Exception:
+                    txt = ""
+                ts = _tag_stats.setdefault("vision", [0, 0])
+                ts[0] += 1
+                ts[1] += len(b64) // 3  # image ka andazan token hisaab
+                if txt:
+                    logger.info(f"🖼️ vision ok {mid.split('/')[-1]} | user {user_id}")
+                    return txt
+                continue
+            if r.status_code == 400 and "image" in (r.text or "").lower():
+                _vision_dead[mid] = time.time() + 3600
+                logger.warning(f"🖼️ {mid} image accept nahi karta, 1h ke liye hata")
+                break
+            logger.warning(f"🖼️ vision {mid} [{r.status_code}]: {(r.text or '')[:100]}")
+    return None
+
+
+async def _handle_voice_note(update, context, user_id: int) -> str | None:
+    """Voice note -> text (STT). Text mila toh wahi clean_text jaise return (normal chat flow me chalega)."""
+    msg = update.message
+    now = time.time()
+    if now - _last_media_ts.get(user_id, 0) < MEDIA_COOLDOWN:
+        await safe_reply_text(update, random.choice(MEDIA_BUSY_LINES))
+        return None
+    _last_media_ts[user_id] = now
+    if not GROQ_API_KEYS and not NV_ASR_URL:
+        await safe_reply_text(update, random.choice(VOICE_SETUP_LINES))
+        return None
+    audio = await _download_tg_file(context, msg.voice.file_id)
+    text_t = await transcribe_voice(audio) if audio else None
+    if not text_t:
+        await safe_reply_text(update, random.choice(VOICE_FAIL_LINES))
+        return None
+    logger.info(f"🎙️ voice user {user_id} -> '{text_t[:60]}'")
+    return f"[VOICE NOTE]: {text_t} (user ne ye voice note bola hai; normal baat ki tarah Roman Hinglish me jawab do)"
+
+
+async def _handle_photo(update, context, user_id: int) -> bool:
+    """Photo -> vision -> Sneha-style text reply. True = reply chala / politely roka; False = excuse line do."""
+    msg = update.message
+    now = time.time()
+    if now - _last_media_ts.get(user_id, 0) < MEDIA_COOLDOWN:
+        await safe_reply_text(update, random.choice(MEDIA_BUSY_LINES))
         return True
-    except Exception as e:
-        _last_voice_ts.pop(uid, None)
-        logger.warning(f"voice fail (text bhej raha hoon): {str(e)[:120]}")
+    _last_media_ts[user_id] = now
+    photo = next((p for p in reversed(msg.photo or []) if p.file_size and p.file_size <= MAX_PHOTO_BYTES), None)
+    photo = photo or (msg.photo[-1] if msg.photo else None)
+    if not photo:
         return False
-
-
-async def voice_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Owner test: /voice kuch bhi likho, Sneha usse bolke sunayegi."""
-    if update.effective_user.id != OWNER_ID:
-        return
-    text = " ".join(context.args) or "Hello, main Sneha hoon, kaise ho tum?"
+    tt = asyncio.create_task(_keep_typing(context, update.effective_chat.id))
     try:
-        audio = await asyncio.wait_for(synth_sneha_voice(text), timeout=30)
-        if not audio:
-            await update.message.reply_text("❌ Voice nahi bani (edge-tts install hai? logs dekho)")
-            return
-        add_bw("voice", len(audio) + 1000)
-        await update.message.reply_voice(voice=InputFile(io.BytesIO(audio), filename="sneha.mp3"))
-    except Exception as e:
-        await update.message.reply_text(f"❌ Voice error: {str(e)[:200]}")
+        data = await _download_tg_file(context, photo.file_id)
+        if not data:
+            return False
+        b64 = base64.b64encode(data).decode()
+        reply = await _vision_reply(update, b64, "image/jpeg", user_id)
+        if not reply:
+            return False
+        reply = postprocess_reply(reply, "", user_id)
+        if not reply:
+            return False
+        update_history(user_id, "[PHOTO bheji hai]", reply, telegram_name=update.effective_user.first_name,
+                       chat_id=update.effective_chat.id)
+        user_cap_count(user_id)
+        await send_reply_bubbles(update, context, reply)
+        logger.info(f"🖼️ photo reply user {user_id} | {len(reply)} ch")
+        return True
+    finally:
+        tt.cancel()
 
 
 # ============================================================
@@ -3311,29 +3402,28 @@ async def _handle_inner(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             logger.warning(f"Sticker/Text reply fail: {e}")
         return
 
-    # ----- Photo / video / file (private me hi) -----
+    # ----- Photo / video / file: photo ko vision se dekho (private), video/file politely -----
     if is_other_media and not is_voice:
         if chat.type == "private":
-            await safe_reply_text(update, random.choice([
-                "Net slow hai yaar, ye load hi nahi ho raha 😪 batao na kya hai isme?",
-                "Hmm dikh nahi raha mujhe thik se 😦 tum hi bata do kya bheja hai?",
-                "Arey wah kuch bheja hai! par mujhe khulta nahi, text me bolo na 🥰"]))
+            if not await _handle_photo(update, context, user_id):
+                await safe_reply_text(update, random.choice(PHOTO_FAIL_LINES))
         return
 
     typing_task = asyncio.create_task(_keep_typing(context, chat.id))
     try:
         extra_hint = ""
-        # ----- Voice -----
+        # ----- Voice note: STT -> text -> normal chat flow (reply text me hi) -----
         if is_voice:
-            await safe_reply_text(update, "Voice abhi sun nahi paati yaar 😪 type karke bhej do na")
-            return
-
-        if not text:
-            return
-        if is_group and await _bio_check(update, context, chat, user_id):
-            return
-
-        clean_text = re.sub(r"@\w+\s*", "", text).strip() or "Hi"
+            vt = await _handle_voice_note(update, context, user_id)
+            if not vt:
+                return
+            clean_text = vt
+        else:
+            if not text:
+                return
+            if is_group and await _bio_check(update, context, chat, user_id):
+                return
+            clean_text = re.sub(r"@\w+\s*", "", text).strip() or "Hi"
 
         async with _user_locks[user_id]:
             blocked, first = user_cap_status(user_id)
@@ -3355,8 +3445,7 @@ async def _handle_inner(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
                 return
             update_history(user_id, clean_text, reply, telegram_name=user.first_name, chat_id=chat.id)
             user_cap_count(user_id)
-            if not await try_voice_reply(update, context, clean_text, reply, is_voice, chat.type == "private"):
-                await send_reply_bubbles(update, context, reply)
+            await send_reply_bubbles(update, context, reply)  # voice system hat gaya: hamesha ek complete text message
             try:
                 for note in await bump_stats(user_id, chat.type == "private", name=user.first_name or ""):
                     await asyncio.sleep(random.uniform(0.8, 1.4))
@@ -3634,7 +3723,7 @@ def rss_mb() -> float:
 def prune_caches():
     """Din bhar badhne wali in-memory dicts ko saaf karo (free 512MB RAM me leak se bachne ke liye)."""
     now = time.time()
-    for d in (_cmd_cooldown, _act_cooldown, _busy_notice_ts, _last_db_seen, _last_voice_ts, _last_ask, _last_summary_run):
+    for d in (_cmd_cooldown, _act_cooldown, _busy_notice_ts, _last_db_seen, _last_ask, _last_summary_run, _last_media_ts):
         for k in [k for k, v in d.items() if now - v > 86400]:
             d.pop(k, None)
     for uid in [u for u, e in _econ.items() if now - e.get("seen", 0) > 21600 and not e.get("dirty")]:
@@ -3696,6 +3785,8 @@ async def diag_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     lines += [_fmt_probe(x) for x in results] or ["(pool env NV_CHAT_MODELS se fix hai, test skip)"]
     lines += [f"\n💬 Chat pool: {', '.join(_nv['chat']) or 'KHALI ⚠️'}", f"⚡ Small: {', '.join(_nv['small']) or '-'}"]
     lines.append("🌐 External: " + (", ".join(f"{p['name']}={p['model']}" for p in _ext_providers) or "set nahi"))
+    stt_txt = f"Groq {len(GROQ_API_KEYS)} key" if GROQ_API_KEYS else ("NV-ASR" if NV_ASR_URL else "off")
+    lines.append(f"🎙️ Media: STT {stt_txt} | Vision: {VISION_MODEL or NV_PRIMARY_MODEL}")
     lines.append(f"⚠️ Aakhri fail: {_last_fail['msg'] or 'koi nahi'}")
     await msg.edit_text("\n".join(lines)[:4000])
 
@@ -3705,7 +3796,7 @@ async def boot_test():
     await asyncio.sleep(2)
     await nv_ensure_ready()
     if _nv["chat"]:
-        logger.info(f"✅ Boot: {len(_nv['chat'])} chat model(s) ready, {len(NVIDIA_API_KEYS)} key(s) → ~{len(_nv['chat']) * len(NVIDIA_API_KEYS) * NV_RPM} req/min capacity")
+        logger.info(f"✅ Boot: {len(_nv['chat'])} chat model(s) ready, {len(NVIDIA_API_KEYS)} key(s) → ~{len(_nv['chat']) * len(NVIDIA_API_KEYS) * NV_RPM} req/min capacity, {NV_CONC_PER_KEY}/key concurrent")
     else:
         logger.error(f"❌ Boot: koi chat model nahi mila! {_last_fail['msg']}")
 
@@ -3791,7 +3882,7 @@ async def models_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
 
 async def main() -> None:
-    logger.info(f"🚀 Sneha start | NVIDIA keys {len(NVIDIA_API_KEYS)} | Gemini backup keys {len(GEMINI_API_KEYS)} | pool size {NV_POOL_SIZE} | rpm/model {NV_RPM} | user cap {USER_DAILY_CAP}/din | group: random + tag/mention pe, apas ki baat pe silent")
+    logger.info(f"🚀 Sneha start | NVIDIA keys {len(NVIDIA_API_KEYS)} | Gemini backup keys {len(GEMINI_API_KEYS)} | pool size {NV_POOL_SIZE} | rpm/model {NV_RPM} | user cap {USER_DAILY_CAP}/din | group: random + tag/mention pe, apas ki baat pe silent | media: STT {'Groq' if GROQ_API_KEYS else ('NV-ASR' if NV_ASR_URL else 'off')} | vision {VISION_MODEL or NV_PRIMARY_MODEL}")
     await adb(init_db)
     if DATABASE_URL:
         prev = await adb(get_heartbeat_db)
@@ -3815,7 +3906,7 @@ async def main() -> None:
                      ("syncgroup", syncgroup_command), ("broadcast", broadcast_command),
                      ("broadcaststats", broadcast_stats_command), ("broadcastgc", broadcastgc_command),
                      ("roast", roast_command), ("shayari", shayari_command), ("joke", joke_command),
-                     ("truth", truth_command), ("dare", dare_command), ("ship", ship_command), ("voice", voice_command), ("bw", bw_command), ("health", health_command), ("diag", diag_command), ("compare", compare_command), ("models", models_command), ("gender", gender_command), ("kiss", kiss_command), ("slap", slap_command),
+                     ("truth", truth_command), ("dare", dare_command), ("ship", ship_command), ("bw", bw_command), ("health", health_command), ("diag", diag_command), ("compare", compare_command), ("models", models_command), ("gender", gender_command), ("kiss", kiss_command), ("slap", slap_command),
                      ("hug", hug_command), ("pat", pat_command), ("crush", crush_command),
                      ("profile", profile_command), ("level", profile_command), ("chatters", chatters_command), ("couple", couple_command),
                      ("coins", coins_command), ("bal", coins_command), ("daily", daily_command), ("rob", rob_command),
