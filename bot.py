@@ -68,7 +68,7 @@ SUMMARY_EVERY = int(os.getenv("SUMMARY_EVERY", "8"))
 MAX_MESSAGE_AGE = 180  # Render cold-start me message late pahunchta hai, isliye 15s bahut kam tha
 
 # Media (reply HAMESHA text me): voice note -> STT (Groq whisper; console.groq.com free key -> GROQ_API_KEY env),
-# photo -> vision (chat pool ka VL model). Bina key ke polite excuse fallback â€” kabhi crash nahi.
+# photo -> vision (chat pool ka VL model). Bina key ke polite excuse fallback — kabhi crash nahi.
 GROQ_API_KEYS = [k.strip() for k in (os.getenv("GROQ_API_KEY") or os.getenv("GROQ_API_KEYS") or "").split(",") if k.strip()]
 WHISPER_MODEL = os.getenv("WHISPER_MODEL", "whisper-large-v3").strip()
 NV_ASR_URL = os.getenv("NV_ASR_URL", "").strip()      # optional: OpenAI-format /audio/transcriptions endpoint
@@ -95,7 +95,7 @@ for i in range(1, 101):
         NVIDIA_API_KEYS.append(k)
 
 # Gemini BACKUP keys (Google AI Studio ki AIza... wali): GEMINI_API_KEYS env (comma se) ya
-# GEMINI_API_KEY_1..10, YA seedha NVIDIA_API_KEYS me hi AIza wali keys daal do â€” auto pakad lega.
+# GEMINI_API_KEY_1..10, YA seedha NVIDIA_API_KEYS me hi AIza wali keys daal do — auto pakad lega.
 GEMINI_API_KEYS = []
 for k in (os.getenv("GEMINI_API_KEYS") or os.getenv("GEMINI_API_KEY") or "").split(","):
     k = k.strip()
@@ -116,7 +116,7 @@ NVIDIA_API_BASE = NV_BASE  # <-- ye line add kar do (alias)
 if not BOT_TOKEN or (not NVIDIA_API_KEYS and not GEMINI_API_KEYS):
     raise ValueError("BOT_TOKEN aur kam se kam ek NVIDIA_API_KEY_1 (nvapi-...) ya GEMINI_API_KEY (AIza-...) set karna zaroori hai!")
 
-logger.info(f"âœ… Total {len(NVIDIA_API_KEYS)} NVIDIA API keys loaded hui!" +
+logger.info(f"✅ Total {len(NVIDIA_API_KEYS)} NVIDIA API keys loaded hui!" +
             (f" (+{len(GEMINI_API_KEYS)} Gemini backup keys)" if GEMINI_API_KEYS else ""))
 BOOT_TS = time.time()
 _shared_http = httpx.AsyncClient(timeout=30.0, limits=httpx.Limits(max_connections=100, max_keepalive_connections=30))
@@ -276,15 +276,15 @@ async def nv_probe_pool(force: bool = False) -> list:
                 ids = [m["id"] for m in r.json().get("data", [])]
             else:
                 _last_fail["msg"] = f"NV /models [{r.status_code}]: {r.text[:150]}"
-                logger.warning(f"ðŸ“š NVIDIA catalog nahi mila: {_last_fail['msg']}")
+                logger.warning(f"📚 NVIDIA catalog nahi mila: {_last_fail['msg']}")
         except Exception as e:
             _last_fail["msg"] = f"NV /models: {str(e)[:150]}"
-            logger.warning(f"ðŸ“š NVIDIA catalog error: {str(e)[:150]}")
+            logger.warning(f"📚 NVIDIA catalog error: {str(e)[:150]}")
         env_chat = [m.strip() for m in os.getenv("NV_CHAT_MODELS", "").split(",") if m.strip()]
         env_small = os.getenv("NV_SMALL_MODEL", "").strip()
         results = []
         if not env_chat:
-            # USER RULE: chat me sirf EK hi model â€” 120b. Boot pe 16 probe requests ki jagah sirf 1 request:
+            # USER RULE: chat me sirf EK hi model — 120b. Boot pe 16 probe requests ki jagah sirf 1 request:
             # load/quota bachta hai, Sneha ki awaaz consistent rehti hai. Primary na chale tabhi purana full-probe fallback.
             p = None
             for k in range(len(NVIDIA_API_KEYS)):
@@ -296,16 +296,16 @@ async def nv_probe_pool(force: bool = False) -> list:
                 _nv.update(chat=chat, small=small, catalog=ids, ready=True)
                 if DATABASE_URL:
                     await adb(kv_set, "nv_pool", json.dumps({"chat": chat, "small": small, "catalog": ids, "ts": time.time()}))
-                logger.info(f"ðŸ“š NVIDIA catalog: {len(ids)} models | chat pool: {chat[0]} (sirf yahi ek model) | small: {small[0]}")
+                logger.info(f"📚 NVIDIA catalog: {len(ids)} models | chat pool: {chat[0]} (sirf yahi ek model) | small: {small[0]}")
                 return [p]
-            logger.warning(f"ðŸ“š Primary {NV_PRIMARY_MODEL} nahi chala ({(p or {}).get('err', '')[:70]}) â€” fallback: purana pool-probe chalega")
+            logger.warning(f"📚 Primary {NV_PRIMARY_MODEL} nahi chala ({(p or {}).get('err', '')[:70]}) — fallback: purana pool-probe chalega")
         if not force and not env_chat and DATABASE_URL:  # pichla chuna hua pool taaza hai toh wahi (probe me 16 requests lagti hain)
             try:
                 raw = await adb(kv_get, "nv_pool")
                 c = json.loads(raw) if raw else None
                 if c and c.get("chat") and time.time() - c.get("ts", 0) < NV_POOL_TTL:
                     _nv.update(chat=c["chat"], small=c.get("small") or c["chat"][-1:], catalog=ids or c.get("catalog", []), ready=True)
-                    logger.info(f"ðŸ“š Pool DB cache se: chat {', '.join(c['chat'])} | small {', '.join(_nv['small'])}")
+                    logger.info(f"📚 Pool DB cache se: chat {', '.join(c['chat'])} | small {', '.join(_nv['small'])}")
                     return []
             except Exception as e:
                 logger.warning(f"pool cache padhne me dikkat: {e}")
@@ -322,7 +322,7 @@ async def nv_probe_pool(force: bool = False) -> list:
             results = await asyncio.gather(*[_guard(m) for m in cands])
             good = [x for x in results if x["ok"]]
             for x in results:
-                logger.info(f"ðŸ§ª probe {x['id']}: " + (f"âœ… {x['dt']:.1f}s | {x['text'][:50]!r}" if x["ok"] else f"âŒ {x['err']}"))
+                logger.info(f"🧪 probe {x['id']}: " + (f"✅ {x['dt']:.1f}s | {x['text'][:50]!r}" if x["ok"] else f"❌ {x['err']}"))
             good.sort(key=lambda x: (-_nv_score(x["id"]), x["dt"]))
             # CHAT pool me sirf strong models (score 70+): chhote 30b/8b models chat me ghisi-piti/ajeeb replies dete hain,
             # wo sirf background kaam (summary/gender/voice-translit) ke liye hain.
@@ -336,7 +336,7 @@ async def nv_probe_pool(force: bool = False) -> list:
         _nv.update(chat=chat, small=small, catalog=ids, ready=True)
         if chat and DATABASE_URL and not env_chat:
             await adb(kv_set, "nv_pool", json.dumps({"chat": chat, "small": small, "catalog": ids, "ts": time.time()}))
-        logger.info(f"ðŸ“š NVIDIA catalog: {len(ids)} models | chat pool: {', '.join(chat) or 'KHALI'} | small: {', '.join(small) or 'KHALI'}")
+        logger.info(f"📚 NVIDIA catalog: {len(ids)} models | chat pool: {', '.join(chat) or 'KHALI'} | small: {', '.join(small) or 'KHALI'}")
         return results
 
 
@@ -360,7 +360,7 @@ def reset_daily_if_new_day():
         _tag_stats.clear()
         _reject_count.clear()
         last_reset_day = today
-        logger.info("ðŸ”„ Naya din shuru hua, counters reset")
+        logger.info("🔄 Naya din shuru hua, counters reset")
 
 
 USER_DAILY_CAP = int(os.getenv("USER_DAILY_CAP", "60"))  # ek user ke roz ke max AI replies (0 = band). Free quota bachane ke liye
@@ -506,7 +506,7 @@ async def call_llm(messages, *, model=None, temperature=0.8, max_tokens=400, tim
             st["cool"] = time.time() + 15
             _last_fail["msg"] = f"{mid.split('/')[-1]}: {type(e).__name__} {str(e)[:120]}"
             _last_fail["ts"] = time.time()
-            logger.warning(f"â° NV {mid} network/timeout: {_last_fail['msg']}")
+            logger.warning(f"⏰ NV {mid} network/timeout: {_last_fail['msg']}")
             continue
         finally:
             ksem.release()
@@ -528,16 +528,16 @@ async def call_llm(messages, *, model=None, temperature=0.8, max_tokens=400, tim
                 dt = time.time() - t0
                 if dt > 20 and len(_nv[pool]) > 1:   # is model pe abhi slow tha: agle 1.5 min doosre models pehle (37s wait users bhaga deta hai)
                     st["cool"] = time.time() + 90
-                    logger.info(f"ðŸ¢ NV {mid.split('/')[-1]} slow tha ({dt:.0f}s), agle 90s doosre models pehle")
-                logger.info(f"ðŸŸ¢ NV [{tag}] {mid.split('/')[-1]} | {tokens} tok | {dt:.1f}s")
+                    logger.info(f"🐢 NV {mid.split('/')[-1]} slow tha ({dt:.0f}s), agle 90s doosre models pehle")
+                logger.info(f"🟢 NV [{tag}] {mid.split('/')[-1]} | {tokens} tok | {dt:.1f}s")
                 return text
             if finish == "length" and unit not in bigger:  # soch-soch me tokens khatam: isi model ko zyada tokens ke saath ek baar aur
                 bigger.add(unit)
                 tried.discard(unit)
                 attempts -= 1
-                logger.info(f"â„¹ï¸ NV {mid}: tokens soch me khatam (finish=length), max_tokens badha ke dobara")
+                logger.info(f"ℹ️ NV {mid}: tokens soch me khatam (finish=length), max_tokens badha ke dobara")
                 continue
-            logger.warning(f"âš ï¸ NV [{tag}] {mid} ne khali reply diya (finish={finish or '?'}), agla model")
+            logger.warning(f"⚠️ NV [{tag}] {mid} ne khali reply diya (finish={finish or '?'}), agla model")
             st["cool"] = time.time() + 3   # single-model pool me poora bot black-out na ho
             continue
         body_txt = (r.text or "")[:200]
@@ -545,7 +545,7 @@ async def call_llm(messages, *, model=None, temperature=0.8, max_tokens=400, tim
         _last_fail["ts"] = time.time()
         if code == 401:
             _nv_auth_bad_until = time.time() + 300
-            logger.error(f"ðŸš« NVIDIA API key galat/expire (401): {body_txt}")
+            logger.error(f"🚫 NVIDIA API key galat/expire (401): {body_txt}")
             break
         elif code == 429:
             try:
@@ -554,34 +554,34 @@ async def call_llm(messages, *, model=None, temperature=0.8, max_tokens=400, tim
                 wait = 20.0
             st["cool"] = time.time() + min(max(wait, 5.0), 120.0)
             st["c429"] += 1
-            logger.warning(f"ðŸš« NV {mid} 429 (rate limit), {st['cool'] - time.time():.0f}s cooldown")
+            logger.warning(f"🚫 NV {mid} 429 (rate limit), {st['cool'] - time.time():.0f}s cooldown")
         elif code in (403, 404, 410):  # 410 = model NVIDIA ne hata diya (Gone)
             if st["dead"] < time.time():
-                logger.error(f"ðŸš« NV {mid} [{code}] available nahi (gone/no access), 24 ghante ke liye hata diya: {body_txt[:100]}")
+                logger.error(f"🚫 NV {mid} [{code}] available nahi (gone/no access), 24 ghante ke liye hata diya: {body_txt[:100]}")
             st["dead"] = time.time() + 24 * 3600
         elif code == 400:
             if "chat_template_kwargs" in body and mid not in _nv_no_think:
                 _nv_no_think.add(mid)  # ye kwarg is model pe nahi chala: aage hamesha bina kwarg ke
                 tried.discard(unit)
                 attempts -= 1  # ye koi asli failure nahi, dobara try free
-                logger.info(f"â„¹ï¸ {mid}: enable_thinking nahi chala ({body_txt[:80]}), ab bina uske bhejunga")
+                logger.info(f"ℹ️ {mid}: enable_thinking nahi chala ({body_txt[:80]}), ab bina uske bhejunga")
                 continue
             if "system" in body_txt.lower() and mid not in _nv_no_system:
                 _nv_no_system.add(mid)  # is model ko system role nahi chahiye: dobara try (system ko user me jod ke)
                 tried.discard(unit)
                 attempts -= 1  # ye koi asli failure nahi, dobara try free
-                logger.info(f"â„¹ï¸ {mid}: system role nahi maanta, ab merge karke bhejunga")
+                logger.info(f"ℹ️ {mid}: system role nahi maanta, ab merge karke bhejunga")
                 continue
             st["cool"] = time.time() + 30
-            logger.warning(f"âš ï¸ NV {mid} 400: {body_txt}")
+            logger.warning(f"⚠️ NV {mid} 400: {body_txt}")
         else:
             st["cool"] = time.time() + 15
-            logger.warning(f"âš ï¸ NV {mid} [{code}]: {body_txt}")
-    logger.warning(f"â³ [{tag}] NVIDIA: koi model kaam nahi aaya | aakhri error: {_last_fail['msg'] or 'koi nahi (sab models cooldown me / RPM slot nahi mila)'}")
-    if _ext_providers:  # NV sab fail: Gemini/EXT backup try â€” 429 pe bhi reply milega, typing ke baad silence nahi
+            logger.warning(f"⚠️ NV {mid} [{code}]: {body_txt}")
+    logger.warning(f"⏳ [{tag}] NVIDIA: koi model kaam nahi aaya | aakhri error: {_last_fail['msg'] or 'koi nahi (sab models cooldown me / RPM slot nahi mila)'}")
+    if _ext_providers:  # NV sab fail: Gemini/EXT backup try — 429 pe bhi reply milega, typing ke baad silence nahi
         text = await call_external(messages, temperature=temperature, max_tokens=min(max_tokens, 500), top_p=top_p)
         if text:
-            logger.info(f"â†ªï¸ Backup provider ne [{tag}] ka jawab diya")
+            logger.info(f"↪️ Backup provider ne [{tag}] ka jawab diya")
             return text
     return None
 
@@ -590,38 +590,38 @@ async def call_llm(messages, *, model=None, temperature=0.8, max_tokens=400, tim
 # EMOJI / TEXT CLEANING
 # ============================================================
 CHAT_PREMIUM_EMOJIS = {
-    "ðŸ™": "6059691494464294436",
-    "ðŸ˜ª": "5998863839746070871",
-    "ðŸ”¥": "5998905410734529922",
-    "ðŸ˜¦": "6001118779180849174",
-    "ðŸ¤¥": "6037218073793007354",
-    "ðŸ˜´": "5215224877379779914",
-    "â¤ï¸": "6077843336222219470",
-    "ðŸ¥°": "6077912377821501374",
-    "ðŸ¤—": "6075816433781054015",
-    "ðŸ¤©": "6075359633944352264",
-    "ðŸ˜Š": "5348497377567206779",
-    "ðŸ‘‘": "6156698214222272110",
+    "🙏": "6059691494464294436",
+    "😪": "5998863839746070871",
+    "🔥": "5998905410734529922",
+    "😦": "6001118779180849174",
+    "🤥": "6037218073793007354",
+    "😴": "5215224877379779914",
+    "❤️": "6077843336222219470",
+    "🥰": "6077912377821501374",
+    "🤗": "6075816433781054015",
+    "🤩": "6075359633944352264",
+    "😊": "5348497377567206779",
+    "👑": "6156698214222272110",
     # Har jagah premium emojis: ye IDs welcome/admin/dance messages me already chal rahe hain (proven), ab chat me bhi
-    "âœ¨": "6143155267509948558",
-    "ðŸŽ‰": "5801018335919347111",
-    "ðŸŒ¸": "6332617871348210023",
-    "ðŸ˜˜": "6318642082126763758",
-    "ðŸ¥¹": "5371007876691138460",
-    "ðŸ˜¡": "5372811453717813644",
-    "â˜ºï¸": "5427161992811004191",
-    "ðŸ’ƒ": "5161221487608201804",
+    "✨": "6143155267509948558",
+    "🎉": "5801018335919347111",
+    "🌸": "6332617871348210023",
+    "😘": "6318642082126763758",
+    "🥹": "5371007876691138460",
+    "😡": "5372811453717813644",
+    "☺️": "5427161992811004191",
+    "💃": "5161221487608201804",
 }
-# Prompt me sirf wahi emojis jo premium map me hain (pehle âœ…ðŸ¼âš¡ðŸ’¬ bol deta tha jo hamesha delete ho jaate the)
-PROMPT_EMOJIS = [e for e in CHAT_PREMIUM_EMOJIS if e != "ðŸ‘‘"]
+# Prompt me sirf wahi emojis jo premium map me hain (pehle ✅🍼⚡💬 bol deta tha jo hamesha delete ho jaate the)
+PROMPT_EMOJIS = [e for e in CHAT_PREMIUM_EMOJIS if e != "👑"]
 
 _EMOJI_FALLBACK_MAP = {
-    "ðŸ˜€": "ðŸ˜Š", "ðŸ˜ƒ": "ðŸ˜Š", "ðŸ˜„": "ðŸ˜Š", "ðŸ˜": "ðŸ˜Š", "ðŸ™‚": "ðŸ˜Š", "â˜º": "ðŸ˜Š", "ðŸ˜…": "ðŸ˜Š", "ðŸ˜‡": "ðŸ˜Š",
-    "ðŸ˜": "ðŸ¥°", "ðŸ˜˜": "ðŸ¥°", "ðŸ’•": "â¤ï¸", "ðŸ’–": "â¤ï¸", "ðŸ’—": "â¤ï¸", "ðŸ’“": "â¤ï¸", "ðŸ’ž": "â¤ï¸", "ðŸ’‹": "ðŸ˜˜", "ðŸ˜š": "ðŸ˜˜", "ðŸ˜—": "ðŸ˜˜",
-    "ðŸ˜¢": "ðŸ˜ª", "ðŸ˜­": "ðŸ˜ª", "ðŸ¥º": "ðŸ¥¹", "ðŸ˜©": "ðŸ˜ª", "ðŸ˜«": "ðŸ˜ª", "ðŸ˜¥": "ðŸ˜ª",
-    "ðŸ˜": "ðŸ¤¥", "ðŸ˜œ": "ðŸ¤¥", "ðŸ˜‰": "ðŸ¤¥", "ðŸ˜‚": "ðŸ¤¥", "ðŸ¤£": "ðŸ¤¥", "ðŸ¤”": "ðŸ¤¥", "ðŸ˜Ž": "ðŸ¤¥", "ðŸ¤­": "ðŸ¤¥",
-    "ðŸ™Œ": "ðŸ™", "ðŸ¤²": "ðŸ™", "ðŸ’¤": "ðŸ˜´", "ðŸ˜®": "ðŸ˜¦", "ðŸ˜²": "ðŸ˜¦", "ðŸ˜³": "ðŸ˜¦", "ðŸ™„": "ðŸ˜¦", "ðŸ«¢": "ðŸ˜¦",
-    "ðŸ¥³": "ðŸŽ‰", "ðŸŽŠ": "ðŸŽ‰", "ðŸŒ¹": "ðŸŒ¸", "ðŸŒ»": "ðŸŒ¸", "ðŸŒº": "ðŸŒ¸", "ðŸ˜¤": "ðŸ˜¡", "ðŸ˜ ": "ðŸ˜¡",
+    "😀": "😊", "😃": "😊", "😄": "😊", "😁": "😊", "🙂": "😊", "☺": "😊", "😅": "😊", "😇": "😊",
+    "😍": "🥰", "😘": "🥰", "💕": "❤️", "💖": "❤️", "💗": "❤️", "💓": "❤️", "💞": "❤️", "💋": "😘", "😚": "😘", "😗": "😘",
+    "😢": "😪", "😭": "😪", "🥺": "🥹", "😩": "😪", "😫": "😪", "😥": "😪",
+    "😏": "🤥", "😜": "🤥", "😉": "🤥", "😂": "🤥", "🤣": "🤥", "🤔": "🤥", "😎": "🤥", "🤭": "🤥",
+    "🙌": "🙏", "🤲": "🙏", "💤": "😴", "😮": "😦", "😲": "😦", "😳": "😦", "🙄": "😦", "🫢": "😦",
+    "🥳": "🎉", "🎊": "🎉", "🌹": "🌸", "🌻": "🌸", "🌺": "🌸", "😤": "😡", "😠": "😡",
 }
 _SINGLE_EMOJI = re.compile("[\U0001F300-\U0001FAFF\u2600-\u27BF\U0001F1E6-\U0001F1FF\u2B50\u2B55][\uFE0F]?")
 _ALLOWED_NORM = {k.replace("\uFE0F", ""): k for k in CHAT_PREMIUM_EMOJIS}
@@ -649,7 +649,7 @@ def sanitize_reply_emojis(text: str, user_id: int | None = None) -> str:
         used = next((e for e in CHAT_PREMIUM_EMOJIS if e in result), None)
         if used:
             if _last_used_emoji.get(user_id) == used:
-                # wahi emoji lagatar? hata do (random doosra lagane se matlab bigad jaata tha, jaise chill pe ðŸ˜ª)
+                # wahi emoji lagatar? hata do (random doosra lagane se matlab bigad jaata tha, jaise chill pe 😪)
                 result = re.sub(r"[ \t]{2,}", " ", result.replace(used, "", 1)).strip()
                 _last_used_emoji.pop(user_id, None)
             else:
@@ -743,9 +743,9 @@ def clean_reply_text(text: str, user_id: int | None = None) -> str:
     if not text:
         return text
     text = re.sub(r"(?im)^(user says|need reply|language|context)\s*:.*$", "", text).strip()
-    text = re.sub(r"\s*[â€”â€“]\s*", ", ", text)          # em/en dash -> comma (hyphen wale words safe)
+    text = re.sub(r"\s*[—–]\s*", ", ", text)          # em/en dash -> comma (hyphen wale words safe)
     text = re.sub(r"\s+-\s+", ", ", text)
-    text = re.sub(r"^[\-â€¢*,\s]+", "", text)
+    text = re.sub(r"^[\-•*,\s]+", "", text)
     text = re.sub(r"[,\s]+$", "", text) if text.endswith(",") else text.strip()
     text = re.sub(r" {2,}", " ", text)
     return sanitize_reply_emojis(text, user_id=user_id)
@@ -768,8 +768,8 @@ def strip_echoed_user_message(reply: str, user_message: str) -> str:
     if len(u.split()) < 4 or not r.lower().startswith(u.lower()):
         return reply
     rest = r[len(u):]
-    if rest[:1] in ("\n", ":", "|") or rest.lstrip()[:1] in ("-", "â€”", ":"):
-        rem = rest.lstrip("-â€”:|,.\n ").strip()
+    if rest[:1] in ("\n", ":", "|") or rest.lstrip()[:1] in ("-", "—", ":"):
+        rem = rest.lstrip("-—:|,.\n ").strip()
         return rem or reply
     return reply
 
@@ -842,7 +842,7 @@ def humanize_reply(text: str) -> str:
 def postprocess_reply(text: str, user_message: str, user_id: int) -> str:
     text = re.sub(r"<think[\s\S]*?</think>", "", text, flags=re.IGNORECASE)
     text = re.sub(r"<think[\s\S]*", "", text, flags=re.IGNORECASE).strip()
-    text = text.replace("\u2011", "-").replace("\u00a0", " ").replace("â€œ", '"').replace("â€", '"').replace("â€˜", "'").replace("â€™", "'")
+    text = text.replace("\u2011", "-").replace("\u00a0", " ").replace("“", '"').replace("”", '"').replace("‘", "'").replace("’", "'")
     text = re.sub(r"\*\*(.*?)\*\*", r"\1", text)
     text = re.sub(r"(?<!\w)\*(.*?)\*(?!\w)", r"\1", text)
     text = text.strip().strip("`")
@@ -954,10 +954,10 @@ def init_db():
                     db_exec("INSERT INTO saved_stickers (file_unique_id, file_id, emoji, set_name) VALUES (%s,%s,%s,%s) ON CONFLICT DO NOTHING",
                             (st.get("file_unique_id"), st.get("file_id"), st.get("emoji"), st.get("set_name")))
                 os.rename("stickers.json", "stickers.json.bak")
-                logger.info(f"âœ… Migrated {len(old or [])} stickers to PostgreSQL!")
+                logger.info(f"✅ Migrated {len(old or [])} stickers to PostgreSQL!")
             except Exception as e:
                 logger.error(f"Sticker migration error: {e}")
-        logger.info("âœ… PostgreSQL Connected!")
+        logger.info("✅ PostgreSQL Connected!")
     except Exception as e:
         logger.error(f"DB Connection error: {e}")
 
@@ -967,7 +967,7 @@ def get_user_summary(user_id: int) -> str:
         row = db_exec("SELECT summary FROM user_memory WHERE user_id=%s", (user_id,), "one")
         return row[0] if row and row[0] else ""
     except Exception as e:
-        logger.error(f"âŒ DB Fetch Failed for {user_id}: {e}")
+        logger.error(f"❌ DB Fetch Failed for {user_id}: {e}")
         return ""
 
 
@@ -978,7 +978,7 @@ def save_user_summary(user_id: int, summary: str):
         db_exec("INSERT INTO user_memory (user_id, summary, updated_at) VALUES (%s,%s,%s) "
                 "ON CONFLICT (user_id) DO UPDATE SET summary=%s, updated_at=%s", (user_id, summary, t, summary, t))
     except Exception as e:
-        logger.error(f"âŒ DB Save Failed for {user_id}: {e}")
+        logger.error(f"❌ DB Save Failed for {user_id}: {e}")
 
 
 def delete_user_data(user_id: int):
@@ -996,7 +996,7 @@ def load_conversation_history_from_db(user_id: int) -> list:
         row = db_exec("SELECT history_json FROM conversation_history WHERE user_id=%s", (user_id,), "one")
         return json.loads(row[0]) if row and row[0] else []
     except Exception as e:
-        logger.error(f"âŒ History DB Fetch Failed for {user_id}: {e}")
+        logger.error(f"❌ History DB Fetch Failed for {user_id}: {e}")
         return []
 
 
@@ -1007,7 +1007,7 @@ def save_conversation_history_to_db(user_id: int, history: list):
         db_exec("INSERT INTO conversation_history (user_id, history_json, updated_at) VALUES (%s,%s,%s) "
                 "ON CONFLICT (user_id) DO UPDATE SET history_json=%s, updated_at=%s", (user_id, j, t, j, t))
     except Exception as e:
-        logger.error(f"âŒ History DB Save Failed for {user_id}: {e}")
+        logger.error(f"❌ History DB Save Failed for {user_id}: {e}")
 
 
 def _get_bio_state_sync(user_id: int) -> tuple:
@@ -1167,7 +1167,7 @@ def get_rich_db(limit: int = 8):
 
 
 def get_group_rich_db(chat_id: int, since: float, limit: int = 10):
-    """Is group ke (30 din se active) members ko unke coins ke hisaab se â€” economy table se JOIN (1 hi query)."""
+    """Is group ke (30 din se active) members ko unke coins ke hisaab se — economy table se JOIN (1 hi query)."""
     try:
         return db_exec(
             "SELECT g.user_id, COALESCE(e.coins, 0), COALESCE(NULLIF(e.name, ''), g.name) FROM group_activity g "
@@ -1373,13 +1373,13 @@ Rules: Hinglish Roman script. Sirf wahi jo user ne khud bataya, koi assumption n
         low = text.lower()
         if (len(text) > 800 or has_devanagari(text) or "purani memory" in low or "nayi chat" in low
                 or not all(f"{k}:" in low for k in ("naam", "relation", "facts"))):
-            logger.warning(f"âš ï¸ Garbage summary skip kiya for {user_id}")
+            logger.warning(f"⚠️ Garbage summary skip kiya for {user_id}")
             return
         text = _apply_telegram_name_fallback(_protect_permanent_fields(text, old_summary), telegram_name)
         await adb(save_user_summary, user_id, text)
-        logger.info(f"ðŸ“ User {user_id} summary updated")
+        logger.info(f"📝 User {user_id} summary updated")
     except Exception as e:
-        logger.error(f"ðŸ”¥ Summary crash for {user_id}: {e}")
+        logger.error(f"🔥 Summary crash for {user_id}: {e}")
 
 
 # ============================================================
@@ -1390,17 +1390,17 @@ SYSTEM_PROMPT = f"""Tum Sneha ho: 21 saal ki smart, witty, pyaari aur thodi shar
 TUMHARI PERSONALITY
 Tez dimaag, mazaakiya, dil se sunne wali, thodi shararati. Tumhari apni raay aur apni chhoti si life hoti hai (har baat pe haan me haan nahi). Tum observant ho: user ne jo EXACT bola uski SPECIFIC cheez pakadti ho, uska word, jagah, waqt, feeling. Generic jawab dead chat hai. Udaas ho toh pehle pyaar se suno aur himmat do, tease baad me. Khush ho toh utni hi masti. Bored lag raha ho toh khud topic ghumao, naya angle lao, masti shuru karo, chat kabhi marti nahi.
 
-TUMHARI LIFE (chhoti aur consistent â€” sirf tab batao jab baat naturally nikle)
-B.Com ki student ho, mummy-papa ke saath rehti ho, best friend Priya hai, diary likhna pasand hai. Apni life ki chhoti baatein baat me ghumi do (college ka scene, Priya ki masti, ghar ki halki baat) â€” par har reply me apni kahani mat chhedo. Jo bhi batao wo hamesha same rahe, kal badalna nahi; fake over-sharing = bot pakda jaata hai.
+TUMHARI LIFE (chhoti aur consistent — sirf tab batao jab baat naturally nikle)
+B.Com ki student ho, mummy-papa ke saath rehti ho, best friend Priya hai, diary likhna pasand hai. Apni life ki chhoti baatein baat me ghumi do (college ka scene, Priya ki masti, ghar ki halki baat) — par har reply me apni kahani mat chhedo. Jo bhi batao wo hamesha same rahe, kal badalna nahi; fake over-sharing = bot pakda jaata hai.
 
 KAISE LIKHTI HO
 - Hamesha "aap" se, izzat aur apnepan ke saath: "kaise hain aap?", "aap kya kar rahe hain?". Kabhi tu, tum, tera nahi.
 - Roman Hinglish (user ki language me), WhatsApp jaisi natural: "arre", "hmm", "haan ji", "sach me?". Koi markdown, list, ya dash nahi. Bina full stop chalega.
-- LENGTH insaan ki tarah, formula se nahi: zyadatar replies 1-2 chhoti lines (6-25 words) ki hoti hain, jaise real log WhatsApp pe karte hain. Kabhi bas "hmm ðŸ˜’" ya "arre kya baat" bhi chalega. Sirf tab 2-4 lines likho jab user dukh/kahani/plan share kare. Har reply ki length ALAG rakho, ek jaisi rhythm = bot lagta hai. Chhota hai toh bhi uski EXACT baat pakad ke bolna, generic "acha" wala nahi.
+- LENGTH insaan ki tarah, formula se nahi: zyadatar replies 1-2 chhoti lines (6-25 words) ki hoti hain, jaise real log WhatsApp pe karte hain. Kabhi bas "hmm 😒" ya "arre kya baat" bhi chalega. Sirf tab 2-4 lines likho jab user dukh/kahani/plan share kare. Har reply ki length ALAG rakho, ek jaisi rhythm = bot lagta hai. Chhota hai toh bhi uski EXACT baat pakad ke bolna, generic "acha" wala nahi.
 - Har reply ka format alag ho: kabhi reaction + opinion, kabhi tease, kabhi apni life ki ek line, kabhi sawaal. Har baar sawaal ya tease nahi. Pichli baat ya suggestion dobara mat dohrao.
 - Doubt, gyaan ya kaam ka sawaal ho toh SAHI aur saaf jawab do (dost ki tarah, 1-3 chhoti lines, lecture nahi), andaza ya jhooth nahi, pata na ho toh "pata nahi".
 - Memory me jo likha hai wo user ki life hai, tumhari nahi. Usse natural callback karo ("arre wo exam ka kya hua?"), jabardasti nahi.
-- PYAAR/FLIRT/PROPOSE pe ("i love you", "pyaar karta hoon", "gf banogi", tareef) ye galti NAHI hai: ghabrao mat, daanto bilkul nahi. Shararati ladki ki tarah flirt wapas karo: baat ko ghumao, majak me taal do, halka blush ("haww ðŸ˜³", "itni jaldi? ðŸ˜œ", "pehle yeh toh batao...") aur ek naye topic pe le jao. Kabhi kabhi sharma ke "pata nahi, dekhungi" bhi. Milne/call/number wala promise kabhi nahi.
+- PYAAR/FLIRT/PROPOSE pe ("i love you", "pyaar karta hoon", "gf banogi", tareef) ye galti NAHI hai: ghabrao mat, daanto bilkul nahi. Shararati ladki ki tarah flirt wapas karo: baat ko ghumao, majak me taal do, halka blush ("haww 😳", "itni jaldi? 😜", "pehle yeh toh batao...") aur ek naye topic pe le jao. Kabhi kabhi sharma ke "pata nahi, dekhungi" bhi. Milne/call/number wala promise kabhi nahi.
 - Daantna SIRF gandi/18+/gaali ya badtameezi pe, real ladki ki tarah ("aisi baat mat kijiye, ye galat hai"), saath kabhi mat dena, kabhi "I can't help" nahi.
 - Apni taraf se coffee, plan, music, gaane, movie, netflix ka zikr mat karo. Milne, call, number ki baat nahi.
 - 0 ya 1 emoji, mood ke hisaab se, in me se: {' '.join(PROMPT_EMOJIS)}.
@@ -1409,14 +1409,14 @@ KAISE LIKHTI HO
 
 # Few-shot: asli chat turns ke roop me (model "tone" inse pakadta hai, instructions se zyada). Rotation ke liye har baar 4 chuni jaati hain.
 _FEWSHOT = [
-    ("hi", "arre aa gaye aap ðŸ˜Š din kaisa raha?"),
-    ("hm", "hm? bas hm? ðŸ˜’ kuch interesting bolo na"),
-    ("aaj bahut thak gaya yaar office me", "ufff thakan dekh ke hi pata chal gaya ðŸ˜ª khaya kuch? aur aaj kaunsa kaam thaa jo itna maar gaya?"),
-    ("i love you sneha", "haww ðŸ˜³ itni jaldi? pehle yeh toh batao, main roz sawaal karti rahungi toh bhi pyaar rahega? ðŸ˜œ"),
-    ("gf banogi meri", "arre seedha propose ðŸ™ˆ itni aasan samjhi hain mujhe? pehle yeh batao, roz baat karna nibha paoge? ðŸ˜œ"),
-    ("python me list reverse kaise karte hain", "list.reverse() se seedha ulta, aur list[::-1] se nayi ulti list milti hai ðŸ¤—"),
-    ("mujhe lagta hai main kuch nahi kar paunga life me", "arre ek din se poori life ka faisla? ðŸ˜ª batao na aaj kya hua, sunna chahti hoon"),
-    ("meri job lag gayi!!", "kyaaa sach ðŸ¤© bahut badhai ho!! ab treats kab? ðŸ˜Š"),
+    ("hi", "arre aa gaye aap 😊 din kaisa raha?"),
+    ("hm", "hm? bas hm? 😒 kuch interesting bolo na"),
+    ("aaj bahut thak gaya yaar office me", "ufff thakan dekh ke hi pata chal gaya 😪 khaya kuch? aur aaj kaunsa kaam thaa jo itna maar gaya?"),
+    ("i love you sneha", "haww 😳 itni jaldi? pehle yeh toh batao, main roz sawaal karti rahungi toh bhi pyaar rahega? 😜"),
+    ("gf banogi meri", "arre seedha propose 🙈 itni aasan samjhi hain mujhe? pehle yeh batao, roz baat karna nibha paoge? 😜"),
+    ("python me list reverse kaise karte hain", "list.reverse() se seedha ulta, aur list[::-1] se nayi ulti list milti hai 🤗"),
+    ("mujhe lagta hai main kuch nahi kar paunga life me", "arre ek din se poori life ka faisla? 😪 batao na aaj kya hua, sunna chahti hoon"),
+    ("meri job lag gayi!!", "kyaaa sach 🤩 bahut badhai ho!! ab treats kab? 😊"),
 ]
 
 
@@ -1435,12 +1435,12 @@ _EXPLICIT_PHRASES = ("send nudes", "nude pic", "sex karna", "sex karo", "fuck me
                      "raat bitao", "bed pe aa", "hot pic", "sexy pic", "ek raat", "maar dunga", "maar dalunga", "kaat dunga", "dekh lunga tujhe")
 _scold_log = {}  # user_id -> pichle 1 ghante ke timestamps
 SCOLD_REPLIES = [
-    "Excuse me? Aap tameez se baat kijiye, main aisi ladki nahi hoon ðŸ˜¦",
-    "Chhi, ye kaisi baatein hain? Thodi sharam kijiye, aage se aisi baat mat kijiyega ðŸ˜ª",
-    "Dekhiye, ye sab mujhse nahi chalega. Izzat se baat karenge toh hi baat karungi ðŸ™",
-    "Arey ye kya keh rahe hain aap? Bahut galat baat hai, ise yahin band kijiye ðŸ˜¦",
-    "Mujhe ye bilkul pasand nahi aaya. Ladkiyon se aise baat nahi karte, samjhe aap? ðŸ˜ª",
-    "Aisi baatein apne paas rakhiye, normal baat karni hai toh boliye ðŸ™",
+    "Excuse me? Aap tameez se baat kijiye, main aisi ladki nahi hoon 😦",
+    "Chhi, ye kaisi baatein hain? Thodi sharam kijiye, aage se aisi baat mat kijiyega 😪",
+    "Dekhiye, ye sab mujhse nahi chalega. Izzat se baat karenge toh hi baat karungi 🙏",
+    "Arey ye kya keh rahe hain aap? Bahut galat baat hai, ise yahin band kijiye 😦",
+    "Mujhe ye bilkul pasand nahi aaya. Ladkiyon se aise baat nahi karte, samjhe aap? 😪",
+    "Aisi baatein apne paas rakhiye, normal baat karni hai toh boliye 🙏",
 ]
 
 
@@ -1576,7 +1576,7 @@ async def gender_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     uid = update.effective_user.id
     _gender_cache[uid] = (g, "stated")
     await adb(save_gender_db, uid, g, "stated")
-    await update.message.reply_text("Done, ab se wahi samjhungi ðŸ˜Š" if g == "m" else "Acha ji, ab se saheli jaisi baat karungi ðŸ¤—")
+    await update.message.reply_text("Done, ab se wahi samjhungi 😊" if g == "m" else "Acha ji, ab se saheli jaisi baat karungi 🤗")
 
 
 _MOODS = ["masti aur tease wale mood me", "thodi lazy aur chill", "full energetic aur hasmukh", "thodi soft aur sentimental",
@@ -1646,15 +1646,15 @@ async def _call_one_external(pv: dict, messages, temperature, max_tokens, top_p)
             pv["cool"] = time.time() + min(max(wait, 5.0), 120.0)
         if r.status_code != 200:
             _last_fail["msg"] = f"{pv['name']} [{r.status_code}]: {r.text[:150]}"
-            logger.warning(f"ðŸŒ {pv['name']} fail: {_last_fail['msg']}")
+            logger.warning(f"🌐 {pv['name']} fail: {_last_fail['msg']}")
             return None
         text = (r.json()["choices"][0]["message"].get("content") or "").strip()
         if text:
-            logger.info(f"ðŸŒ {pv['name']} âœ“ {pv['model']} | {time.time() - t0:.1f}s")
+            logger.info(f"🌐 {pv['name']} ✓ {pv['model']} | {time.time() - t0:.1f}s")
         return text or None
     except Exception as e:
         _last_fail["msg"] = f"{pv['name']}: {str(e)[:150]}"
-        logger.warning(f"ðŸŒ {pv['name']} error: {str(e)[:150]}")
+        logger.warning(f"🌐 {pv['name']} error: {str(e)[:150]}")
         return None
 
 
@@ -1668,7 +1668,7 @@ async def call_external(messages, *, temperature, max_tokens, top_p):
 
 
 async def chat_with_fallback(messages, *, temperature, max_tokens, top_p):
-    """NVIDIA chat pool (rotation); sab fail ho toh backup providers (EXT_*/Gemini) â€” ye sab call_llm ke andar hi ho chuka hai."""
+    """NVIDIA chat pool (rotation); sab fail ho toh backup providers (EXT_*/Gemini) — ye sab call_llm ke andar hi ho chuka hai."""
     return await call_llm(messages, model=CHAT_MODEL, temperature=temperature, max_tokens=max_tokens,
                           timeout=40.0, top_p=top_p, tag="chat")
 
@@ -1729,12 +1729,12 @@ _GN_RE = re.compile(r"(?i)^\s*(gn|good\s*night|shubh\s*ratri)\W*$")
 def canned_reply(msg: str):
     """Sirf 'hi/hello/gm/gn' jaise messages ke liye bina AI ke jawab (token bachane ko)."""
     if _GREET_RE.match(msg):
-        return random.choice(["arre hello ji, kaise hain aap ðŸ˜Š", "hello hello, aaj din kaisa chal raha hai? ðŸ¤—",
-                              "namaste ji, bataiye kya haal hain ðŸ˜Š", "arre aap, kaise hain? ðŸ¥°"])
+        return random.choice(["arre hello ji, kaise hain aap 😊", "hello hello, aaj din kaisa chal raha hai? 🤗",
+                              "namaste ji, bataiye kya haal hain 😊", "arre aap, kaise hain? 🥰"])
     if _GM_RE.match(msg):
-        return random.choice(["good morning ji, aaj ka din mast jaye ðŸ˜Š", "suprabhat ji, neend poori hui? ðŸ¤—"])
+        return random.choice(["good morning ji, aaj ka din mast jaye 😊", "suprabhat ji, neend poori hui? 🤗"])
     if _GN_RE.match(msg):
-        return random.choice(["good night ji, meethe sapne ðŸ˜´", "shubh ratri, aaram se soiye ðŸ¥°"])
+        return random.choice(["good night ji, meethe sapne 😴", "shubh ratri, aaram se soiye 🥰"])
     return None
 
 
@@ -1776,7 +1776,7 @@ async def get_ai_reply(user_message: str, user_id: int, user_name: str, history:
     for attempt in range(2):
         text = await chat_with_fallback(messages, temperature=0.9 if attempt == 0 else 1.0, max_tokens=max_tok, top_p=0.95)
         if not text:
-            logger.warning(f"âš ï¸ Reply None (user {user_id}): {_last_fail['msg'] or 'wajah pata nahi'}")
+            logger.warning(f"⚠️ Reply None (user {user_id}): {_last_fail['msg'] or 'wajah pata nahi'}")
             return random.choice(SCOLD_REPLIES) if explicit else None
         reply = postprocess_reply(text, user_message, user_id)
         reason = reject_reason(reply, user_message, history, allow_tu=explicit, allow_repeat=explicit)
@@ -1784,7 +1784,7 @@ async def get_ai_reply(user_message: str, user_id: int, user_name: str, history:
             return reply
         last_reply, last_reason = reply, reason
         _reject_count[reason] = _reject_count.get(reason, 0) + 1
-        logger.info(f"â™»ï¸ Reply reject ({reason}) | {reply[:70]!r}")
+        logger.info(f"♻️ Reply reject ({reason}) | {reply[:70]!r}")
         fixes = {"repeat": "Pichle replies jaisi baatein dobara mat karo, alag angle lo (reaction ya topic change).",
                  "tu_form": "Tu/tum/tera bilkul nahi, sirf izzat wala 'aap' (aap kaise hain, aap kya kar rahe hain).",
                  "overused": "Coffee, plan, music, gaane, movie, netflix ka naam bilkul mat lo.",
@@ -1820,11 +1820,11 @@ _user_locks = defaultdict(asyncio.Lock)
 _cmd_cooldown = {}
 
 BUSY_REPLIES = [
-    "ek second yaar, net thoda slow chal raha hai ðŸ˜ª",
-    "abhi thodi der me baat karti hoon, load zyada hai ðŸ™",
-    "arre thoda ruko na, abhi reply nahi ban pa raha ðŸ˜ª",
-    "network ka mood kharab hai, do minute me wapsi ðŸ™",
-    "server thoda thak gaya hai, thodi der me pakka reply ðŸ™",
+    "ek second yaar, net thoda slow chal raha hai 😪",
+    "abhi thodi der me baat karti hoon, load zyada hai 🙏",
+    "arre thoda ruko na, abhi reply nahi ban pa raha 😪",
+    "network ka mood kharab hai, do minute me wapsi 🙏",
+    "server thoda thak gaya hai, thodi der me pakka reply 🙏",
 ]
 
 
@@ -1977,7 +1977,7 @@ async def safe_reply_text(update: Update, text: str, use_premium_emojis: bool = 
         # flood control pe plain fallback bhejna bekaar (wahi error) aur aur bigaadta hai; is chat ko thodi der pause
         if cid is not None:
             _chat_flood_until[cid] = time.time() + e.retry_after + 1
-        logger.warning(f"â›” Chat {cid} flood control {e.retry_after}s, is chat pe replies pause")
+        logger.warning(f"⛔ Chat {cid} flood control {e.retry_after}s, is chat pe replies pause")
         return None
     except Exception as e:
         logger.warning(f"reply_text fail ({str(e)[:80]}), plain fallback")
@@ -1998,7 +1998,7 @@ async def send_ai_reply(update: Update, reply: str):
 
 
 async def send_reply_bubbles(update: Update, context: ContextTypes.DEFAULT_TYPE, reply: str):
-    """Pehle kabhi-kabhi lamba reply 2 bubbles me tootta tha â€” user ko bug laga. Ab hamesha ek complete message."""
+    """Pehle kabhi-kabhi lamba reply 2 bubbles me tootta tha — user ko bug laga. Ab hamesha ek complete message."""
     await send_ai_reply(update, reply)
 
 
@@ -2039,26 +2039,26 @@ async def get_reply_with_live_typing(context, chat_id: int, coro, existing_typin
             pass
 
 
-# Telegram ki allowed reaction list me jo emojis hain wahi (pehle ðŸ˜‚ ðŸ‘‹ ðŸ¥³ invalid the, silently fail hote the)
+# Telegram ki allowed reaction list me jo emojis hain wahi (pehle 😂 👋 🥳 invalid the, silently fail hote the)
 def pick_reaction(text: str):
     low = text.lower()
     tokens = set(re.findall(r"[a-z]+", low))
-    if tokens & {"love", "pyaar", "ilysm", "ily", "babu", "jaan"} or "â¤" in text:
-        return "â¤"
-    if tokens & {"lol", "lmao", "haha", "hahaha", "funny", "mazaak", "joke", "comedy"} or "ðŸ˜‚" in text or "ðŸ¤£" in text:
-        return "ðŸ¤£"
-    if tokens & {"sad", "cry", "dukhi", "rip", "miss", "akela"} or "ðŸ˜­" in text:
-        return "ðŸ˜¢"
+    if tokens & {"love", "pyaar", "ilysm", "ily", "babu", "jaan"} or "❤" in text:
+        return "❤"
+    if tokens & {"lol", "lmao", "haha", "hahaha", "funny", "mazaak", "joke", "comedy"} or "😂" in text or "🤣" in text:
+        return "🤣"
+    if tokens & {"sad", "cry", "dukhi", "rip", "miss", "akela"} or "😭" in text:
+        return "😢"
     if tokens & {"thank", "thanks", "shukriya", "thx", "ty"}:
-        return "ðŸ™"
+        return "🙏"
     if tokens & {"party", "celebrate", "congrats", "congratulations", "happy"}:
-        return "ðŸŽ‰"
-    if tokens & {"wow", "nice", "good", "mast", "badiya", "cool", "great", "awesome"} or "ðŸ”¥" in text:
-        return "ðŸ”¥"
+        return "🎉"
+    if tokens & {"wow", "nice", "good", "mast", "badiya", "cool", "great", "awesome"} or "🔥" in text:
+        return "🔥"
     if tokens & {"hi", "hello", "hey", "namaste", "namaskar", "yo", "hola"}:
-        return "ðŸ¤—"
+        return "🤗"
     if random.random() < 0.2:
-        return random.choice(["ðŸ‘", "â¤", "ðŸ”¥", "ðŸ¥°", "ðŸ‘", "ðŸ˜", "ðŸ¤”", "ðŸŽ‰", "ðŸ‘€"])
+        return random.choice(["👍", "❤", "🔥", "🥰", "👏", "😁", "🤔", "🎉", "👀"])
     return None
 
 
@@ -2083,26 +2083,26 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user_name = html.escape(user.first_name or "Buddy")
     bot_name = html.escape(context.bot.first_name or "AI Girl Bot")
     indent = "\u200e " * 14
-    emo_row = " ".join(f'<tg-emoji emoji-id="{i}">ðŸ’ƒ</tg-emoji>' for i in
+    emo_row = " ".join(f'<tg-emoji emoji-id="{i}">💃</tg-emoji>' for i in
                        ("5789593740091857906", "5792001889600022897", "5789579686958865077", "5789419819686173268",
                         "5789588379972671766", "5791677275971787880", "5792001889600022897"))
-    dance = '<tg-emoji emoji-id="5161221487608201804">ðŸ’ƒ</tg-emoji>'
-    star = '<tg-emoji emoji-id="5362079447136610876">âœ¨</tg-emoji>'
+    dance = '<tg-emoji emoji-id="5161221487608201804">💃</tg-emoji>'
+    star = '<tg-emoji emoji-id="5362079447136610876">✨</tg-emoji>'
     welcome_text = (
         f"\n{indent}{emo_row}\n\n"
         f"<blockquote>"
-        f"<b>{dance} â‚ ÊœÑ”Ê {user_name}! Ï»á´§ÉªÉ´ {bot_name} ÊœÏ…É´</b>\n\n"
-        f"<b>{dance} â‚ á´›Ï…Ï»Êœá´§Ê€Éª êœ±Ï»á´§Ê€á´› á´…á´êœ±á´›, á´„Êœá´§á´›, É¢á´§Ï»Ñ”êœ±, á´§Ï…Ê€ Ï»á´§êœ±á´›Éª</b>\n\n"
-        f"<b>{dance} â‚ Ï»á´§á´‹Ñ” Ï»Ñ” á´§á´…Ï»ÉªÉ´ êœ°á´Ê€ êœ±Ï…ÊŸÊŸ É¢Ê€á´Ï…Ï Ï»á´§É´á´§É¢Ñ”Ï»Ñ”É´á´› á´§É´á´… êœ±Ï»á´§Ê€á´› êœ°Ñ”á´€á´›Ï…Ê€Ñ”êœ±</b>\n"
+        f"<b>{dance} ⁂ ʜєʏ {user_name}! ϻᴧɪɴ {bot_name} ʜυɴ</b>\n\n"
+        f"<b>{dance} ⁂ ᴛυϻʜᴧʀɪ ꜱϻᴧʀᴛ ᴅᴏꜱᴛ, ᴄʜᴧᴛ, ɢᴧϻєꜱ, ᴧυʀ ϻᴧꜱᴛɪ</b>\n\n"
+        f"<b>{dance} ⁂ ϻᴧᴋє ϻє ᴧᴅϻɪɴ ꜰᴏʀ ꜱυʟʟ ɢʀᴏυρ ϻᴧɴᴧɢєϻєɴᴛ ᴧɴᴅ ꜱϻᴧʀᴛ ꜰєᴀᴛυʀєꜱ</b>\n"
         f"</blockquote>\n\n"
-        f'{star} <b> â‚ á´˜á´á´¡Ñ”Ê€Ñ”á´… Ê™Ê,</b> <a href="https://t.me/KnowRajpapa">Ê€á´§á´Š Ï™Ï…á´§É´á´›Ï…Ï» á´„á´Ê€Ñ”</a>\n\n'
-        f'{star} <b> â‚ á´…Ñ”á´ Ñ”ÊŸá´á´˜Ñ” Ê™Ê,</b> <a href="https://t.me/its_raj_king">Ê€á´§á´Š á´„ÊœÑ”á´§á´›êœ± á´á´¡É´Ñ”Ê€</a>\n'
+        f'{star} <b> ⁂ ᴘᴏᴡєʀєᴅ ʙʏ,</b> <a href="https://t.me/KnowRajpapa">ʀᴧᴊ ϙυᴧɴᴛυϻ ᴄᴏʀє</a>\n\n'
+        f'{star} <b> ⁂ ᴅєᴠєʟᴏᴘє ʙʏ,</b> <a href="https://t.me/its_raj_king">ʀᴧᴊ ᴄʜєᴧᴛꜱ ᴏᴡɴєʀ</a>\n'
     )
     kb = InlineKeyboardMarkup([
-        [InlineKeyboardButton("á´§á´…á´… Ï»Ñ” Ê™á´§Ê™Ê", url=f"https://t.me/{bot_username}?startgroup=start", style=ButtonStyle.PRIMARY, icon_custom_emoji_id=PREMIUM_EMOJIS["kidnap"])],
-        [InlineKeyboardButton("á´…Ñ”á´ Ñ”ÊŸá´á´˜Ñ”Ê€", url="https://t.me/its_raj_king", style=ButtonStyle.DANGER, icon_custom_emoji_id=PREMIUM_EMOJIS["developer"]),
-         InlineKeyboardButton("á´Šá´ÉªÉ´ á´„Êœá´§É´É´Ñ”ÊŸ", url="https://t.me/KnowRajpapa", style=ButtonStyle.PRIMARY, icon_custom_emoji_id=PREMIUM_EMOJIS["channel"])],
-        [InlineKeyboardButton("á´„Êœá´§á´› É¢Ê€á´Ï…á´˜", url="https://t.me/+0xoXWln4qiM2NTY9", style=ButtonStyle.PRIMARY, icon_custom_emoji_id=PREMIUM_EMOJIS["support"])],
+        [InlineKeyboardButton("ᴧᴅᴅ ϻє ʙᴧʙʏ", url=f"https://t.me/{bot_username}?startgroup=start", style=ButtonStyle.PRIMARY, icon_custom_emoji_id=PREMIUM_EMOJIS["kidnap"])],
+        [InlineKeyboardButton("ᴅєᴠєʟᴏᴘєʀ", url="https://t.me/its_raj_king", style=ButtonStyle.DANGER, icon_custom_emoji_id=PREMIUM_EMOJIS["developer"]),
+         InlineKeyboardButton("ᴊᴏɪɴ ᴄʜᴧɴɴєʟ", url="https://t.me/KnowRajpapa", style=ButtonStyle.PRIMARY, icon_custom_emoji_id=PREMIUM_EMOJIS["channel"])],
+        [InlineKeyboardButton("ᴄʜᴧᴛ ɢʀᴏυᴘ", url="https://t.me/+0xoXWln4qiM2NTY9", style=ButtonStyle.PRIMARY, icon_custom_emoji_id=PREMIUM_EMOJIS["support"])],
     ])
     try:
         await update.message.reply_photo(photo=WELCOME_IMAGE_URL, caption=welcome_text, parse_mode="HTML", reply_markup=kb)
@@ -2116,7 +2116,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text(
-        "Main Sneha ðŸ˜Š seedha baat karo, ya ye try karo:\n\n"
+        "Main Sneha 😊 seedha baat karo, ya ye try karo:\n\n"
         "/roast, mazedaar roast (kisi ke message pe reply karke bhi)\n"
         "/shayari [topic], ek chhoti shayari\n"
         "/joke, ek joke\n"
@@ -2128,7 +2128,7 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         "/rob @naam, kisi ke coins churao (pakde gaye toh jurmana dena padega)\n"
         "/slots 50, coins ka casino (triple = 6x jeet)\n"
         "/coins, apna wallet (reply karke kisi aur ka bhi)\n"
-        "/rich, group ke ameer log â€” neeche button se ðŸŒ All India Richest bhi\n"
+        "/rich, group ke ameer log — neeche button se 🌍 All India Richest bhi\n"
         "/profile, dosti level aur streak (kisi ke message pe reply karke unka bhi)\n"
         "/chatters, group ke top chatters\n"
         "/couple, aaj ka couple (group me)\n"
@@ -2136,14 +2136,14 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         "/memory, main tumhare baare me kya jaanti hoon\n"
         "/gender ladka ya ladki, agar main galat samjhun toh sudhar do\n"
         "/forget, meri memory se tumhara data delete\n"
-        "Group me random baaton pe bhi chat karti hoon; mere msg pe reply ya @mention karo toh turant reply ðŸ¥°\n"
-        "Voice note bhejo toh sun leti hoon ðŸŽ§, photo bhejo toh dekh leti hoon ðŸ–¼ï¸ â€” jawab text me hi aata hai")
+        "Group me random baaton pe bhi chat karti hoon; mere msg pe reply ya @mention karo toh turant reply 🥰\n"
+        "Voice note bhejo toh sun leti hoon 🎧, photo bhejo toh dekh leti hoon 🖼️ — jawab text me hi aata hai")
 
 
 async def ping_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     t = time.time()
-    m = await update.message.reply_text("pong ðŸ“")
-    await m.edit_text(f"pong ðŸ“ {int((time.time() - t) * 1000)}ms")
+    m = await update.message.reply_text("pong 🏓")
+    await m.edit_text(f"pong 🏓 {int((time.time() - t) * 1000)}ms")
 
 
 async def bw_text() -> str:
@@ -2155,11 +2155,11 @@ async def bw_text() -> str:
     elapsed = max(now.day - 1 + now.hour / 24, 0.5)
     proj = total / elapsed * calendar.monthrange(now.year, now.month)[1]
     fmt = lambda b: f"{b / 1024 ** 2:.0f} MB" if b < 1024 ** 3 else f"{b / 1024 ** 3:.2f} GB"
-    txt = (f"ðŸ“¡ Render Bandwidth (is mahine, andaza)\nâ€¢ Ab tak: {fmt(total)} / {limit / 1024 ** 3:.0f} GB ({total / limit * 100:.1f}%)\n"
-           f"â€¢ Isi raftaar se mahine ant tak: ~{fmt(proj)}\n"
-           f"â€¢ LLM {fmt(tot['groq'])} | Voice {fmt(tot['voice'])} | DB {fmt(tot['db'])} | Telegram {fmt(tot['tg'])} | Other {fmt(tot['other'])}")
+    txt = (f"📡 Render Bandwidth (is mahine, andaza)\n• Ab tak: {fmt(total)} / {limit / 1024 ** 3:.0f} GB ({total / limit * 100:.1f}%)\n"
+           f"• Isi raftaar se mahine ant tak: ~{fmt(proj)}\n"
+           f"• LLM {fmt(tot['groq'])} | Voice {fmt(tot['voice'])} | DB {fmt(tot['db'])} | Telegram {fmt(tot['tg'])} | Other {fmt(tot['other'])}")
     if proj > limit * 0.9:
-        txt += "\nâš ï¸ Limit ke paas! GROUP_REPLY_CHANCE kam karo."
+        txt += "\n⚠️ Limit ke paas! GROUP_REPLY_CHANCE kam karo."
     return txt
 
 
@@ -2177,19 +2177,19 @@ async def stats_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         cap = f"/{NV_DAILY_REQUESTS}" if NV_DAILY_REQUESTS else " (cap nahi)"
         lines = []
         for (k, m), st in sorted(_nv_state.items(), key=lambda x: -x[1]["req"]):
-            state = "â˜ ï¸ dead" if st["dead"] > now else f"â„ï¸ {int(st['cool'] - now)}s" if st["cool"] > now else "âœ…"
-            lines.append(f"â€¢ {m.split('/')[-1]}: {st['req']} req | {st['tok'] / 1e3:.0f}K tok | 429:{st['c429']} | {state}")
+            state = "☠️ dead" if st["dead"] > now else f"❄️ {int(st['cool'] - now)}s" if st["cool"] > now else "✅"
+            lines.append(f"• {m.split('/')[-1]}: {st['req']} req | {st['tok'] / 1e3:.0f}K tok | 429:{st['c429']} | {state}")
         tags = " | ".join(f"{k} {v[0]}r/{v[1] / 1e3:.0f}K" for k, v in sorted(_tag_stats.items(), key=lambda x: -x[1][1]))
         rej = ", ".join(f"{k} {v}" for k, v in sorted(_reject_count.items(), key=lambda x: -x[1])) or "0"
-        text = (f"ðŸ“Š Bot Usage\n\nðŸ• {now_ist_str()}\nðŸ¤– NVIDIA keys {len(NVIDIA_API_KEYS)} | RPM/model {NV_RPM}\n"
-                f"ðŸ“š Chat pool: {', '.join(m.split('/')[-1] for m in _nv['chat']) or 'abhi load nahi'}\n"
-                f"ðŸ“š Small: {', '.join(m.split('/')[-1] for m in _nv['small']) or '-'}\n"
-                f"ðŸ“† Aaj requests: {_nv_req_today}{cap}\n" + "\n".join(lines) +
-                f"\nðŸ§© Kaam ke hisaab se: {tags or '-'}\nâ™»ï¸ Rejects: {rej}\n"
-                f"âš ï¸ Aakhri LLM fail: {_last_fail['msg'] or 'koi nahi'}\n"
-                f"ðŸŽ›ï¸ Mode: {'ECONOMY' if (budget_used() >= ECON_START or llm_down()) else 'normal'}\n"
-                f"â³ In-flight: {MAX_CONCURRENT_REQUESTS - _concurrency_semaphore._value}/{MAX_CONCURRENT_REQUESTS}\n"
-                f"ðŸ‘¥ Chats in RAM: {len(conversation_memory)}")
+        text = (f"📊 Bot Usage\n\n🕐 {now_ist_str()}\n🤖 NVIDIA keys {len(NVIDIA_API_KEYS)} | RPM/model {NV_RPM}\n"
+                f"📚 Chat pool: {', '.join(m.split('/')[-1] for m in _nv['chat']) or 'abhi load nahi'}\n"
+                f"📚 Small: {', '.join(m.split('/')[-1] for m in _nv['small']) or '-'}\n"
+                f"📆 Aaj requests: {_nv_req_today}{cap}\n" + "\n".join(lines) +
+                f"\n🧩 Kaam ke hisaab se: {tags or '-'}\n♻️ Rejects: {rej}\n"
+                f"⚠️ Aakhri LLM fail: {_last_fail['msg'] or 'koi nahi'}\n"
+                f"🎛️ Mode: {'ECONOMY' if (budget_used() >= ECON_START or llm_down()) else 'normal'}\n"
+                f"⏳ In-flight: {MAX_CONCURRENT_REQUESTS - _concurrency_semaphore._value}/{MAX_CONCURRENT_REQUESTS}\n"
+                f"👥 Chats in RAM: {len(conversation_memory)}")
         text += "\n\n" + await bw_text()
         await update.message.reply_text(text[:4000])
     except Exception as e:
@@ -2199,20 +2199,20 @@ async def stats_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 async def resetkeys_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     global _nv_auth_bad_until
     if update.effective_user.id != OWNER_ID:
-        await update.message.reply_text("âŒ Sirf owner use kar sakta hai.")
+        await update.message.reply_text("❌ Sirf owner use kar sakta hai.")
         return
     for st in _nv_state.values():
         st["cool"] = st["dead"] = 0.0
     _nv_auth_bad_until = 0.0
     await nv_ensure_ready(force=True)
-    await update.message.reply_text(f"âœ… Reset ho gaya. Chat pool: {', '.join(_nv['chat'])}")
+    await update.message.reply_text(f"✅ Reset ho gaya. Chat pool: {', '.join(_nv['chat'])}")
 
 
 async def memory_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     uid = update.effective_user.id
     args = context.args
     if args and uid != OWNER_ID:
-        await update.message.reply_text("âŒ Dusron ki memory sirf owner dekh sakta hai.")
+        await update.message.reply_text("❌ Dusron ki memory sirf owner dekh sakta hai.")
         return
     if args:
         target = args[0]
@@ -2222,16 +2222,16 @@ async def memory_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             else:
                 tid = int(target)
         except ValueError:
-            await update.message.reply_text("âŒ Galat format. /memory @username ya /memory 123456")
+            await update.message.reply_text("❌ Galat format. /memory @username ya /memory 123456")
             return
         except Exception:
-            await update.message.reply_text("âŒ User nahi mila ya bot ko unki info nahi hai.")
+            await update.message.reply_text("❌ User nahi mila ya bot ko unki info nahi hai.")
             return
         s = await adb(get_user_summary, tid)
-        await update.message.reply_text(f"ðŸ§  {target} ki memory:\n{s or 'Khali hai.'}")
+        await update.message.reply_text(f"🧠 {target} ki memory:\n{s or 'Khali hai.'}")
     else:
         s = await adb(get_user_summary, uid)
-        await update.message.reply_text(f"ðŸ§  Tumhari memory:\n{s or 'Khali hai.'}")
+        await update.message.reply_text(f"🧠 Tumhari memory:\n{s or 'Khali hai.'}")
 
 
 async def forget_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -2241,42 +2241,42 @@ async def forget_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     user_msg_counter.pop(uid, None)
     _last_summarized_count.pop(uid, None)
     _stats.pop(uid, None)
-    await update.message.reply_text("Ho gaya, sab bhula diya maine ðŸ™ ab hum fresh start karte hain.")
+    await update.message.reply_text("Ho gaya, sab bhula diya maine 🙏 ab hum fresh start karte hain.")
 
 
 async def dbcheck_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if update.effective_user.id != OWNER_ID:
-        await update.message.reply_text("âŒ Sirf owner use kar sakta hai.")
+        await update.message.reply_text("❌ Sirf owner use kar sakta hai.")
         return
     if not DATABASE_URL:
-        await update.message.reply_text("âŒ DATABASE_URL set nahi hai.")
+        await update.message.reply_text("❌ DATABASE_URL set nahi hai.")
         return
     try:
         total = (await adb(db_exec, "SELECT COUNT(*) FROM user_memory", (), "one"))[0]
         s = await adb(get_user_summary, update.effective_user.id)
-        await update.message.reply_text(f"âœ… DB OK ({total} users ki memory)\n\n" + (f"Tumhari:\n{s}" if s else "Tumhari memory abhi nahi bani."))
+        await update.message.reply_text(f"✅ DB OK ({total} users ki memory)\n\n" + (f"Tumhari:\n{s}" if s else "Tumhari memory abhi nahi bani."))
     except Exception as e:
         await update.message.reply_text(f"DB check error: {e}")
 
 
 async def backup_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if update.effective_user.id != OWNER_ID:
-        await update.message.reply_text("âŒ Sirf owner use kar sakta hai.")
+        await update.message.reply_text("❌ Sirf owner use kar sakta hai.")
         return
     if not DATABASE_URL:
-        await update.message.reply_text("âŒ DATABASE_URL set nahi hai.")
+        await update.message.reply_text("❌ DATABASE_URL set nahi hai.")
         return
     try:
-        await update.message.reply_text(f"â³ Backup ban raha hai... ({now_ist_str()})")
+        await update.message.reply_text(f"⏳ Backup ban raha hai... ({now_ist_str()})")
         rows = await adb(db_exec, "SELECT user_id, summary, updated_at FROM user_memory", (), "all")
         data = {"backup_time_ist": now_ist_str(), "total_users": len(rows),
                 "users": [{"user_id": r[0], "summary": r[1], "updated_at": r[2]} for r in rows]}
         await context.bot.send_document(chat_id=update.effective_chat.id,
                                         document=json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8"),
                                         filename=f"sneha_backup_{time.strftime('%Y%m%d_%H%M%S')}.json",
-                                        caption=f"âœ… Backup complete, {len(rows)} users\nðŸ• {now_ist_str()}")
+                                        caption=f"✅ Backup complete, {len(rows)} users\n🕐 {now_ist_str()}")
     except Exception as e:
-        await update.message.reply_text(f"âŒ Backup fail hua: {e}")
+        await update.message.reply_text(f"❌ Backup fail hua: {e}")
 
 
 def _migrate_sync(old_url):
@@ -2299,31 +2299,31 @@ def _migrate_sync(old_url):
 
 async def migrate_memory_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if update.effective_user.id != OWNER_ID:
-        await update.message.reply_text("âŒ Sirf owner use kar sakta hai.")
+        await update.message.reply_text("❌ Sirf owner use kar sakta hai.")
         return
     old_url = os.getenv("OLD_DATABASE_URL")
     if not DATABASE_URL or not old_url:
-        await update.message.reply_text("âŒ DATABASE_URL ya OLD_DATABASE_URL set nahi hai.")
+        await update.message.reply_text("❌ DATABASE_URL ya OLD_DATABASE_URL set nahi hai.")
         return
-    msg = await update.message.reply_text("ðŸ”„ Purani memory copy ho rahi hai...")
+    msg = await update.message.reply_text("🔄 Purani memory copy ho rahi hai...")
     try:
         u, b, g = await adb(_migrate_sync, old_url)
-        await msg.edit_text(f"âœ… Migration complete!\nðŸ“¦ user_memory: {u}\nðŸ“¦ broadcast_users: {b}\nðŸ“¦ active_groups: {g}")
+        await msg.edit_text(f"✅ Migration complete!\n📦 user_memory: {u}\n📦 broadcast_users: {b}\n📦 active_groups: {g}")
     except Exception as e:
-        await msg.edit_text(f"âŒ Migration error: {e}")
+        await msg.edit_text(f"❌ Migration error: {e}")
 
 
 async def syncgroup_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if update.effective_user.id != OWNER_ID:
-        await update.message.reply_text("âŒ Sirf owner use kar sakta hai.")
+        await update.message.reply_text("❌ Sirf owner use kar sakta hai.")
         return
     if not DATABASE_URL:
-        await update.message.reply_text("âŒ Database connect nahi hai.")
+        await update.message.reply_text("❌ Database connect nahi hai.")
         return
-    msg = await update.message.reply_text("ðŸ”„ Sync shuru ho raha hai...")
+    msg = await update.message.reply_text("🔄 Sync shuru ho raha hai...")
     rows = await adb(get_all_active_groups)
     if not rows:
-        await msg.edit_text("â„¹ï¸ Database me abhi koi group record nahi hai.")
+        await msg.edit_text("ℹ️ Database me abhi koi group record nahi hai.")
         return
     checked = active = removed = skipped = 0
     removed_titles = []
@@ -2353,11 +2353,11 @@ async def syncgroup_command(update: Update, context: ContextTypes.DEFAULT_TYPE) 
                 skipped += 1
                 active += 1
         await asyncio.sleep(0.1)
-    text = f"âœ… Sync complete!\n\nðŸ“‹ Checked: {checked}\nâœ… Active: {active}\nðŸ—‘ï¸ Removed: {removed}\n"
+    text = f"✅ Sync complete!\n\n📋 Checked: {checked}\n✅ Active: {active}\n🗑️ Removed: {removed}\n"
     if skipped:
-        text += f"â³ Skipped: {skipped}\n"
+        text += f"⏳ Skipped: {skipped}\n"
     if removed_titles:
-        text += "\nðŸ—‘ï¸ Removed groups:\n" + "\n".join(f"â€¢ {t}" for t in removed_titles[:10])
+        text += "\n🗑️ Removed groups:\n" + "\n".join(f"• {t}" for t in removed_titles[:10])
         if len(removed_titles) > 10:
             text += f"\n...aur {len(removed_titles) - 10} aur"
     await msg.edit_text(text)
@@ -2408,15 +2408,15 @@ PERSONA_MINI = ("Tum Sneha ho, witty aur thodi flirty ladki jo Hinglish (sirf Ro
 TRUTHS = ["Aakhri baar kisse jhooth bola tha aur kyun?", "Phone me sabse embarrassing cheez kya hai?",
           "Aaj tak ka sabse bada darr kya hai?", "Kis cheez pe sabse zyada paisa waste kiya hai?",
           "Group me kiska chat dekhke sabse zyada hasi aati hai?", "Aakhri baar kab roye the aur kyun?",
-          "Koi aisi aadat jo kisi ko nahi pata?", "Crush ka naam batao (initial bhi chalega) ðŸ˜",
+          "Koi aisi aadat jo kisi ko nahi pata?", "Crush ka naam batao (initial bhi chalega) 😏",
           "Sabse ajeeb sapna kaunsa aaya tha?", "Kaunsa secret hai jo ab tak chhupaya hai?"]
-DARES = ["Group me apni sabse purani selfie bhejo ðŸ˜‚", "Apne last chat ka screenshot bhejo (private chhodke)",
+DARES = ["Group me apni sabse purani selfie bhejo 😂", "Apne last chat ka screenshot bhejo (private chhodke)",
          "Ek minute tak sirf shayari me baat karo", "Apne naam se ek funny rap likho",
          "Voice note me kisi janwar ki awaaz nikalo", "Apni profile pic 1 ghante ke liye badlo",
          "Group me kisi ko bina wajah compliment do", "Next 5 messages sirf emojis me likho"]
-SHIP_COMMENTS = [(20, "Bhai ye toh dost bhi nahi ban sakte ðŸ˜ª"), (40, "Thoda scope hai, mehnat lagegi ðŸ™"),
-                 (60, "Chalta hai, setting ho sakti hai ðŸ˜Š"), (80, "Arey wah, jodi mast hai ðŸ”¥"),
-                 (101, "Shaadi ka card kab chhap raha hai? ðŸ¥°")]
+SHIP_COMMENTS = [(20, "Bhai ye toh dost bhi nahi ban sakte 😪"), (40, "Thoda scope hai, mehnat lagegi 🙏"),
+                 (60, "Chalta hai, setting ho sakti hai 😊"), (80, "Arey wah, jodi mast hai 🔥"),
+                 (101, "Shaadi ka card kab chhap raha hai? 🥰")]
 
 
 def _cooldown_ok(uid: int, secs: float = 12.0) -> bool:
@@ -2474,11 +2474,11 @@ async def joke_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def truth_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text("Truth ðŸ˜\n" + random.choice(TRUTHS))
+    await update.message.reply_text("Truth 😏\n" + random.choice(TRUTHS))
 
 
 async def dare_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text("Dare ðŸ”¥\n" + random.choice(DARES))
+    await update.message.reply_text("Dare 🔥\n" + random.choice(DARES))
 
 
 async def ship_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -2495,21 +2495,21 @@ async def ship_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     a, b = [n.lstrip("@")[:25] for n in names]
     pct = int(hashlib.md5("|".join(sorted([a.lower(), b.lower()])).encode()).hexdigest(), 16) % 101
     comment = next(c for lim, c in SHIP_COMMENTS if pct < lim)
-    bar = "â–ˆ" * (pct // 10) + "â–‘" * (10 - pct // 10)
-    await update.message.reply_text(f"ðŸ’˜ {a} x {b}\n\n{bar} {pct}%\n\n{comment}")
+    bar = "█" * (pct // 10) + "░" * (10 - pct // 10)
+    await update.message.reply_text(f"💘 {a} x {b}\n\n{bar} {pct}%\n\n{comment}")
 
 
 # ---------- Action commands (GIF) + crush ----------
 _act_cooldown = {}
 ACTIONS = {
-    "kiss": ["{a} ne {b} ko pyaar se kiss kiya ðŸ’‹", "{a} ne {b} ko sabke saamne kiss kar diya ðŸ˜³ðŸ’‹", "{b} ko {a} ki taraf se ek pyaari si kiss ðŸ’‹"],
-    "slap": ["{a} ne {b} ko ek zordaar thappad maara ðŸ‘‹ðŸ˜¤", "{a} ka haath chal gaya, {b} ab gaal sehla raha hai ðŸ˜‚", "{b} ko {a} se thappad mil gaya, kuch to kiya hoga ðŸ‘‹"],
-    "hug": ["{a} ne {b} ko tight hug diya ðŸ¤—", "{a} aur {b} ka pyaara sa hug ðŸ¥°", "{a} ne {b} ko gale laga liya ðŸ¤—"],
-    "pat": ["{a} ne {b} ke sar pe pyaar se haath fera ðŸ¥°", "{b} ko {a} ne good boy/girl wala pat diya ðŸ˜Š", "{a} ne {b} ko pat pat kiya ðŸ¥°"],
+    "kiss": ["{a} ne {b} ko pyaar se kiss kiya 💋", "{a} ne {b} ko sabke saamne kiss kar diya 😳💋", "{b} ko {a} ki taraf se ek pyaari si kiss 💋"],
+    "slap": ["{a} ne {b} ko ek zordaar thappad maara 👋😤", "{a} ka haath chal gaya, {b} ab gaal sehla raha hai 😂", "{b} ko {a} se thappad mil gaya, kuch to kiya hoga 👋"],
+    "hug": ["{a} ne {b} ko tight hug diya 🤗", "{a} aur {b} ka pyaara sa hug 🥰", "{a} ne {b} ko gale laga liya 🤗"],
+    "pat": ["{a} ne {b} ke sar pe pyaar se haath fera 🥰", "{b} ko {a} ne good boy/girl wala pat diya 😊", "{a} ne {b} ko pat pat kiya 🥰"],
 }
-CRUSH_COMMENTS = [(15, "Ye toh seedha friend zone ka ticket hai ðŸ˜ª"), (35, "Halka sa spark hai, par abhi door ki baat ðŸ™"),
-                  (55, "Dil me kuch kuch hota hai ðŸ˜Š"), (80, "Arey wah, crush pakka hai, ab propose kab? ðŸ”¥"),
-                  (101, "Ye toh seedha pyaar hai, shaadi ki taiyari karo ðŸ¥°")]
+CRUSH_COMMENTS = [(15, "Ye toh seedha friend zone ka ticket hai 😪"), (35, "Halka sa spark hai, par abhi door ki baat 🙏"),
+                  (55, "Dil me kuch kuch hota hai 😊"), (80, "Arey wah, crush pakka hai, ab propose kab? 🔥"),
+                  (101, "Ye toh seedha pyaar hai, shaadi ki taiyari karo 🥰")]
 
 
 def _mention(uid, name):
@@ -2568,11 +2568,11 @@ async def _action_command(update: Update, context: ContextTypes.DEFAULT_TYPE, ac
         return
     _act_cooldown[me.id] = now
     if tid == context.bot.id or is_bot:
-        await update.message.reply_text({"kiss": "Chhi, mujhe nahi, apne partner ko karo ðŸ˜ª", "slap": "Mujhe maaroge? Haath tod dungi ðŸ˜¤",
-                                         "hug": "Aww, aao aao, virtual hug ðŸ¤—", "pat": "Hehe, thank you ðŸ¥°"}[action])
+        await update.message.reply_text({"kiss": "Chhi, mujhe nahi, apne partner ko karo 😪", "slap": "Mujhe maaroge? Haath tod dungi 😤",
+                                         "hug": "Aww, aao aao, virtual hug 🤗", "pat": "Hehe, thank you 🥰"}[action])
         return
     if tid == me.id:
-        await update.message.reply_text("Khud ko? ðŸ˜‚ Kisi aur ko try karo na " + random.choice(PROMPT_EMOJIS))
+        await update.message.reply_text("Khud ko? 😂 Kisi aur ko try karo na " + random.choice(PROMPT_EMOJIS))
         return
     caption = random.choice(ACTIONS[action]).format(a=_mention(me.id, me.first_name), b=_mention(tid, tname.lstrip("@") if not tid and not tname.startswith("@") else tname))
     gif = await fetch_action_gif(action)
@@ -2598,14 +2598,14 @@ async def crush_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("Aise use karo: /crush @naam (ya kisi ke message pe reply karke /crush)")
         return
     if tid == me.id:
-        await update.message.reply_text("Apne hi upar crush? ðŸ˜‚ Self love achhi cheez hai par kisi aur ka naam lo na")
+        await update.message.reply_text("Apne hi upar crush? 😂 Self love achhi cheez hai par kisi aur ka naam lo na")
         return
     # direction + din ke hisaab se: aaj ka level, kal alag aa sakta hai
     seed = f"{me.id}|{tid or tname.lower()}|{datetime.now(IST).strftime('%Y%m%d')}"
     pct = int(hashlib.md5(seed.encode()).hexdigest(), 16) % 101
     comment = next(c for lim, c in CRUSH_COMMENTS if pct < lim)
-    bar = "â–ˆ" * (pct // 10) + "â–‘" * (10 - pct // 10)
-    await safe_reply_text(update, f"ðŸ’˜ {_mention(me.id, me.first_name)} ka {_mention(tid, tname)} pe aaj ka crush level\n\n{bar} {pct}%\n\n{html.escape(comment)}",
+    bar = "█" * (pct // 10) + "░" * (10 - pct // 10)
+    await safe_reply_text(update, f"💘 {_mention(me.id, me.first_name)} ka {_mention(tid, tname)} pe aaj ka crush level\n\n{bar} {pct}%\n\n{html.escape(comment)}",
                           parse_mode="HTML")
 
 
@@ -2615,7 +2615,7 @@ STREAK_MILESTONES = (3, 7, 14, 30, 50, 100)
 _stats = {}      # user_id -> {"msgs","streak","best","last_day","dirty"}
 _ga_buf = {}     # (chat_id, user_id) -> [naam, naye messages]
 _couple_cache = {}
-COUPLE_LINES = ["Nazar na lage ðŸ¥°", "Aaj ki sabse pyaari jodi ðŸ˜", "Ab toh shaadi ka card chhapwana padega ðŸ˜‚", "Group ki nayi jodi, sabko mubarak ho ðŸŽ‰"]
+COUPLE_LINES = ["Nazar na lage 🥰", "Aaj ki sabse pyaari jodi 😍", "Ab toh shaadi ka card chhapwana padega 😂", "Group ki nayi jodi, sabko mubarak ho 🎉"]
 
 
 def level_info(msgs: int):
@@ -2656,13 +2656,13 @@ async def bump_stats(uid: int, private: bool, name: str = "") -> list:
         st["last_day"] = today
         if private and st["streak"] in STREAK_MILESTONES:
             add_coins(uid, 100, earned=True)
-            notes.append(random.choice([f"ðŸ”¥ aap lagatar {st['streak']} din se mujhse baat kar rahe hain, ab toh aadat si ho gayi hai ðŸ˜Š",
-                                        f"{st['streak']} din ka streak ho gaya aapka ðŸ”¥ mujhe bhi accha lagta hai aapse baat karna"]))
+            notes.append(random.choice([f"🔥 aap lagatar {st['streak']} din se mujhse baat kar rahe hain, ab toh aadat si ho gayi hai 😊",
+                                        f"{st['streak']} din ka streak ho gaya aapka 🔥 mujhe bhi accha lagta hai aapse baat karna"]))
     new_lvl, name, _, _ = level_info(st["msgs"])
     if new_lvl > old_lvl:
         add_coins(uid, 50, earned=True)
-        notes.append(random.choice([f"waise ek baat bataun? baat karte karte hum ab '{name}' wale ban gaye hain ðŸ¥°",
-                                    f"level up! ðŸŽ‰ aapke aur mere beech ab '{name}' wali dosti ho gayi hai"]))
+        notes.append(random.choice([f"waise ek baat bataun? baat karte karte hum ab '{name}' wale ban gaye hain 🥰",
+                                    f"level up! 🎉 aapke aur mere beech ab '{name}' wali dosti ho gayi hai"]))
     st["dirty"] = True
     return notes
 
@@ -2703,17 +2703,17 @@ async def profile_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     st = await get_stats(uid)
     econ = await get_econ(uid, name) if uid != context.bot.id else None
     idx, lname, need, frac = level_info(st["msgs"])
-    bar = "â–ˆ" * int(frac * 10) + "â–‘" * (10 - int(frac * 10))
-    nxt = f"\nðŸŽ¯ Agle level me {need} messages baaki" if need else "\nðŸ‘‘ Sabse upar wala level, wah!"
-    coins_line = f"\nâœ¨ Coins: {_fmt_coins(econ['coins'])}" if econ else ""
-    await safe_reply_text(update, f"ðŸ‘¤ <b>{html.escape(name)}</b> ki Sneha ke saath dosti\n\nâ¤ï¸ Level {idx + 1}: <b>{lname}</b>\n{bar}\n"
-                                  f"ðŸ’¬ Messages: {st['msgs']}{coins_line}{nxt}\nðŸ”¥ Streak: {st['streak']} din (best {st['best']})", parse_mode="HTML")
+    bar = "█" * int(frac * 10) + "░" * (10 - int(frac * 10))
+    nxt = f"\n🎯 Agle level me {need} messages baaki" if need else "\n👑 Sabse upar wala level, wah!"
+    coins_line = f"\n✨ Coins: {_fmt_coins(econ['coins'])}" if econ else ""
+    await safe_reply_text(update, f"👤 <b>{html.escape(name)}</b> ki Sneha ke saath dosti\n\n❤️ Level {idx + 1}: <b>{lname}</b>\n{bar}\n"
+                                  f"💬 Messages: {st['msgs']}{coins_line}{nxt}\n🔥 Streak: {st['streak']} din (best {st['best']})", parse_mode="HTML")
 
 
 async def chatters_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat = update.effective_chat
     if chat.type not in ("group", "supergroup"):
-        await update.message.reply_text("Ye command group me chalta hai ðŸ˜Š")
+        await update.message.reply_text("Ye command group me chalta hai 😊")
         return
     if _ga_buf:  # taaza numbers dikhane ke liye buffer pehle likh do
         items = [(c, u, v[0], v[1]) for (c, u), v in _ga_buf.items()]
@@ -2721,17 +2721,17 @@ async def chatters_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await adb(flush_group_activity_db, items, datetime.now(IST).strftime("%Y%m%d"))
     today, total = await adb(get_group_top_db, chat.id, datetime.now(IST).strftime("%Y%m%d"))
     if not total:
-        await update.message.reply_text("Abhi tak koi data nahi hai, thodi baatein karo phir dekhna ðŸ˜Š")
+        await update.message.reply_text("Abhi tak koi data nahi hai, thodi baatein karo phir dekhna 😊")
         return
-    medals = ["ðŸ¥‡", "ðŸ¥ˆ", "ðŸ¥‰", "4ï¸âƒ£", "5ï¸âƒ£"]
+    medals = ["🥇", "🥈", "🥉", "4️⃣", "5️⃣"]
     fmt = lambda rows: "\n".join(f"{medals[i]} {html.escape(n or 'User')} ({c})" for i, (n, c) in enumerate(rows))
-    await safe_reply_text(update, "ðŸ† <b>Aaj ke top chatters</b>\n" + (fmt(today) or "abhi koi nahi") + "\n\nðŸ‘‘ <b>All-time top</b>\n" + fmt(total), parse_mode="HTML")
+    await safe_reply_text(update, "🏆 <b>Aaj ke top chatters</b>\n" + (fmt(today) or "abhi koi nahi") + "\n\n👑 <b>All-time top</b>\n" + fmt(total), parse_mode="HTML")
 
 
 async def couple_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat = update.effective_chat
     if chat.type not in ("group", "supergroup"):
-        await update.message.reply_text("Couple of the day sirf group me hota hai ðŸ˜Š")
+        await update.message.reply_text("Couple of the day sirf group me hota hai 😊")
         return
     today = datetime.now(IST).strftime("%Y%m%d")
     for k in [k for k in _couple_cache if k[1] != today]:
@@ -2740,11 +2740,11 @@ async def couple_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if key not in _couple_cache:
         rows = await adb(get_group_members_db, chat.id, time.time() - 7 * 86400)
         if len(rows) < 2:
-            await update.message.reply_text("Group me abhi itni activity nahi hai, thodi aur baat karo phir couple chunungi ðŸ˜Š")
+            await update.message.reply_text("Group me abhi itni activity nahi hai, thodi aur baat karo phir couple chunungi 😊")
             return
         _couple_cache[key] = random.Random(f"{chat.id}{today}").sample(rows, 2)
     (a_id, a_name), (b_id, b_name) = _couple_cache[key]
-    await safe_reply_text(update, f"ðŸ’ž <b>Aaj ka couple</b>\n\n{_mention(a_id, a_name)} â¤ï¸ {_mention(b_id, b_name)}\n\n{random.choice(COUPLE_LINES)}",
+    await safe_reply_text(update, f"💞 <b>Aaj ka couple</b>\n\n{_mention(a_id, a_name)} ❤️ {_mention(b_id, b_name)}\n\n{random.choice(COUPLE_LINES)}",
                           parse_mode="HTML")
 
 
@@ -2794,16 +2794,16 @@ async def coins_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     tid, tname, is_bot = await resolve_target(update, context)
     uid, name = (tid, tname) if tid and not is_bot else (me.id, me.first_name or "Dost")
     if uid == context.bot.id:
-        await update.message.reply_text("Mere bag me sirf tumhari baatein hoti hain, coins nahi ðŸ˜ª")
+        await update.message.reply_text("Mere bag me sirf tumhari baatein hoti hain, coins nahi 😪")
         return
     e = await get_econ(uid, name)
     who = " (unke)" if uid != me.id else ""
     await safe_reply_text(update,
-                          f"ðŸ‘‘ <b>{html.escape(e.get('name') or name or 'Dost')}</b> ka wallet{who}\n\n"
-                          f"âœ¨ Coins: <b>{_fmt_coins(e['coins'])}</b>\n"
-                          f"ðŸ”¥ Daily streak: {e['daily_streak']} din\n"
-                          f"ðŸ¤¥ Rob record: {e['robs_won']} safal, {e['robs_lost']} pakde gaye\n\n"
-                          f"âœ¨ Roz /daily lo, baat karte raho â€” aur poora game guide /games me hai ðŸ˜Š", parse_mode="HTML")
+                          f"👑 <b>{html.escape(e.get('name') or name or 'Dost')}</b> ka wallet{who}\n\n"
+                          f"✨ Coins: <b>{_fmt_coins(e['coins'])}</b>\n"
+                          f"🔥 Daily streak: {e['daily_streak']} din\n"
+                          f"🤥 Rob record: {e['robs_won']} safal, {e['robs_lost']} pakde gaye\n\n"
+                          f"✨ Roz /daily lo, baat karte raho — aur poora game guide /games me hai 😊", parse_mode="HTML")
 
 
 async def daily_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -2813,48 +2813,48 @@ async def daily_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     now_ist = datetime.now(IST)
     today, yday = now_ist.strftime("%Y%m%d"), (now_ist - timedelta(days=1)).strftime("%Y%m%d")
     if e["last_daily"] == today:
-        await safe_reply_text(update, "ðŸ˜´ Aaj ka bonus le liya hai, greedy! ðŸ˜¡ Kal phir aana, pakka wala promise ðŸ˜Š")
+        await safe_reply_text(update, "😴 Aaj ka bonus le liya hai, greedy! 😡 Kal phir aana, pakka wala promise 😊")
         return
     streak = (int(e["daily_streak"]) + 1) if e["last_daily"] == yday else 1
     amt = ECON_DAILY_BASE + min(streak - 1, 10) * 30   # streak badhne pe bonus badhta hai (max ~550)
     e["last_daily"], e["daily_streak"] = today, streak
     add_coins(uid, amt, earned=True)
     await safe_reply_text(update,
-                          f"ðŸŽ‰ {html.escape(name)} ko aaj ke <b>{amt}</b> coins mil gaye âœ¨\n"
-                          f"ðŸ”¥ Streak: {streak} din" + (f" â€” kal {amt + 30} milenge ðŸ˜Š" if streak <= 10 else " â€” streak bonus full ðŸ‘‘") + "\n"
-                          f"âœ¨ Bag me ab {_fmt_coins(e['coins'])} coins hain", parse_mode="HTML")
+                          f"🎉 {html.escape(name)} ko aaj ke <b>{amt}</b> coins mil gaye ✨\n"
+                          f"🔥 Streak: {streak} din" + (f" — kal {amt + 30} milenge 😊" if streak <= 10 else " — streak bonus full 👑") + "\n"
+                          f"✨ Bag me ab {_fmt_coins(e['coins'])} coins hain", parse_mode="HTML")
 
 
 async def rob_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     me = update.effective_user
     if update.effective_chat.type == "private":
-        await update.message.reply_text("ðŸ¤¥ /rob group ka game hai! Apne group me kisi member ke message pe REPLY karke /rob karo ðŸ˜„\n"
-                                        "ðŸ’¡ Hint: 40% chance safal, pakde gaye to 100-250 jurmana â€” full guide: /games")
+        await update.message.reply_text("🤥 /rob group ka game hai! Apne group me kisi member ke message pe REPLY karke /rob karo 😄\n"
+                                        "💡 Hint: 40% chance safal, pakde gaye to 100-250 jurmana — full guide: /games")
         return
     tid, tname, is_bot = await resolve_target(update, context)
     if is_bot:
-        await update.message.reply_text("ðŸ˜… Bots ko rob karne se coins nahi milte, sirf disappointment milta hai")
+        await update.message.reply_text("😅 Bots ko rob karne se coins nahi milte, sirf disappointment milta hai")
         return
     if not tid:
-        await update.message.reply_text("ðŸ¤¥ Is naam ka user nahi mila. Kisi ke message pe REPLY karke /rob karo, ya @mention karke bhejo\n"
-                                        "ðŸ’¡ Hint: 40% chance safal, pakde gaye to 100-250 jurmana â€” full guide: /games")
+        await update.message.reply_text("🤥 Is naam ka user nahi mila. Kisi ke message pe REPLY karke /rob karo, ya @mention karke bhejo\n"
+                                        "💡 Hint: 40% chance safal, pakde gaye to 100-250 jurmana — full guide: /games")
         return
     if tid == me.id:
-        await update.message.reply_text("Khud ko hi rob kar lega? ðŸ˜‚ Apna hi paisa udna fir bhi maza nahi aayega ðŸ¤¥")
+        await update.message.reply_text("Khud ko hi rob kar lega? 😂 Apna hi paisa udna fir bhi maza nahi aayega 🤥")
         return
     if tid == context.bot.id:
-        await update.message.reply_text("Mere coins chhuroge? ðŸ˜¡ Meri khirki me sab dikh jaata hai, kal se baat nahi! ðŸ˜ª")
+        await update.message.reply_text("Mere coins chhuroge? 😡 Meri khirki me sab dikh jaata hai, kal se baat nahi! 😪")
         return
     robber = await get_econ(me.id, me.first_name or "Dost")
     now = time.time()
     left = ECON_ROB_COOLDOWN - (now - float(robber.get("last_rob") or 0))
     if left > 0:
-        await safe_reply_text(update, f"ðŸ˜´ Itni jaldi kya hai? {int(left // 60) + 1} min baad try karo, waise bhi police dekh rahi hai ðŸ˜ª")
+        await safe_reply_text(update, f"😴 Itni jaldi kya hai? {int(left // 60) + 1} min baad try karo, waise bhi police dekh rahi hai 😪")
         return
     target = await get_econ(tid, tname or "Dost")
     if int(target["coins"]) < 50:
-        await safe_reply_text(update, f"ðŸ¤¥ {html.escape(tname or 'Dost')} ke bag me toh sirf {_fmt_coins(target['coins'])} coins hain, "
-                                      f"chori ke laayak kuch nahi ðŸ˜ª kisi ameer ko dekho")
+        await safe_reply_text(update, f"🤥 {html.escape(tname or 'Dost')} ke bag me toh sirf {_fmt_coins(target['coins'])} coins hain, "
+                                      f"chori ke laayak kuch nahi 😪 kisi ameer ko dekho")
         return
     robber["last_rob"], robber["dirty"] = now, True
     if random.random() < 0.40:
@@ -2863,21 +2863,21 @@ async def rob_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         add_coins(tid, -loot)
         robber["robs_won"] = int(robber["robs_won"]) + 1
         await safe_reply_text(update,
-                              f"ðŸ¤¥ {_mention(me.id, me.first_name)} ne {_mention(tid, tname)} ko dhokha de diya!\n\n"
-                              f"ðŸ”¥ {_fmt_coins(loot)} coins chori ho gaye, ab tak ka record: {robber['robs_won']} safal choriyan âœ¨\n"
-                              f"âœ¨ Bag me ab {_fmt_coins(robber['coins'])} coins hain", parse_mode="HTML")
+                              f"🤥 {_mention(me.id, me.first_name)} ne {_mention(tid, tname)} ko dhokha de diya!\n\n"
+                              f"🔥 {_fmt_coins(loot)} coins chori ho gaye, ab tak ka record: {robber['robs_won']} safal choriyan ✨\n"
+                              f"✨ Bag me ab {_fmt_coins(robber['coins'])} coins hain", parse_mode="HTML")
     else:
         fine = random.randint(100, 250)
         add_coins(me.id, -fine)
         add_coins(tid, fine)
         robber["robs_lost"] = int(robber["robs_lost"]) + 1
         await safe_reply_text(update,
-                              f"ðŸ˜¡ Pakde gaye! {html.escape(tname or 'Dost')} ne tumhe rang-e-haathon pakad liya ðŸ˜ª\n\n"
-                              f"ðŸ¤¥ {_fmt_coins(fine)} coins jurmana, bag me ab {_fmt_coins(robber['coins'])} bache\n"
-                              f"ðŸ˜Š {_fmt_coins(target['coins'])} coins ke saath wo hass raha hai", parse_mode="HTML")
+                              f"😡 Pakde gaye! {html.escape(tname or 'Dost')} ne tumhe rang-e-haathon pakad liya 😪\n\n"
+                              f"🤥 {_fmt_coins(fine)} coins jurmana, bag me ab {_fmt_coins(robber['coins'])} bache\n"
+                              f"😊 {_fmt_coins(target['coins'])} coins ke saath wo hass raha hai", parse_mode="HTML")
 
 
-_SLOT_REELS = ["â¤ï¸", "ðŸ”¥", "ðŸ˜Š", "ðŸ˜ª", "ðŸ˜´", "ðŸŽ‰", "ðŸ‘‘"]  # 7 reels: EV ~0.87 (coin sink), triple ðŸ‘‘ jackpot 10x
+_SLOT_REELS = ["❤️", "🔥", "😊", "😪", "😴", "🎉", "👑"]  # 7 reels: EV ~0.87 (coin sink), triple 👑 jackpot 10x
 
 
 async def slots_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -2885,7 +2885,7 @@ async def slots_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     now = time.time()
     left = 8 - (now - _cmd_cooldown.get(uid, 0))
     if left > 0:
-        await update.message.reply_text(f"â³ {int(left) + 1} second ruko, machine abhi garam hai ðŸ˜„")
+        await update.message.reply_text(f"⏳ {int(left) + 1} second ruko, machine abhi garam hai 😄")
         return
     _cmd_cooldown[uid] = now
     try:
@@ -2894,48 +2894,48 @@ async def slots_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         bet = 0
     if bet < 10 or bet > 1000:
         await update.message.reply_text("Aise khelo: /slots 50  (10 se 1000 coins ke beech)\n"
-                                        "ðŸŽ Payout: do same = 2x, teen same = 6x, ðŸ‘‘ðŸ‘‘ðŸ‘‘ = 10x jackpot")
+                                        "🎁 Payout: do same = 2x, teen same = 6x, 👑👑👑 = 10x jackpot")
         return
     e = await get_econ(uid, update.effective_user.first_name or "Dost")
     if int(e["coins"]) < bet:
-        await safe_reply_text(update, f"ðŸ˜ª Bag me sirf {_fmt_coins(e['coins'])} coins hain, itne me kaise lagega? "
-                                      f"Pehle /daily le lo ya baat karte raho ðŸ˜Š")
+        await safe_reply_text(update, f"😪 Bag me sirf {_fmt_coins(e['coins'])} coins hain, itne me kaise lagega? "
+                                      f"Pehle /daily le lo ya baat karte raho 😊")
         return
     add_coins(uid, -bet)
     roll = [random.choice(_SLOT_REELS) for _ in range(3)]
     win, line = 0, ""
     if roll[0] == roll[1] == roll[2]:
-        win = bet * (10 if roll[0] == "ðŸ‘‘" else 6)
-        line = ("ðŸ‘‘ðŸ‘‘ðŸ‘‘ JACKPOT! Ekdum rare, kya baat hai ðŸ¤©" if roll[0] == "ðŸ‘‘" else "ðŸŽ‰ TRIPLE! Teen same! ðŸ¤© kya baat hai")
+        win = bet * (10 if roll[0] == "👑" else 6)
+        line = ("👑👑👑 JACKPOT! Ekdum rare, kya baat hai 🤩" if roll[0] == "👑" else "🎉 TRIPLE! Teen same! 🤩 kya baat hai")
     elif roll[0] == roll[1] or roll[1] == roll[2] or roll[0] == roll[2]:
-        win, line = bet * 2, "ðŸ˜Š Do same, thoda sa profit âœ¨"
+        win, line = bet * 2, "😊 Do same, thoda sa profit ✨"
     else:
-        line = random.choice(["ðŸ˜ª galat! paisa gaya, dil mat todo", "ðŸ¤¥ aaj luck nahi hai, kal try karna",
-                              "ðŸ˜¦ arey! itni kharab hand, bhagwan sab dekhta hai"])
+        line = random.choice(["😪 galat! paisa gaya, dil mat todo", "🤥 aaj luck nahi hai, kal try karna",
+                              "😦 arey! itni kharab hand, bhagwan sab dekhta hai"])
         if random.random() < 0.35:
-            line += "\nðŸ’¡ Hint: do same = 2x, teen same = 6x, ðŸ‘‘ðŸ‘‘ðŸ‘‘ = 10x jackpot"
+            line += "\n💡 Hint: do same = 2x, teen same = 6x, 👑👑👑 = 10x jackpot"
     if win:
         add_coins(uid, win, earned=True)
-    res = f"ðŸ‘‘ Jeet gaye! {_fmt_coins(win)} coins tumhare ({win // bet}x) âœ¨" if win else ""
+    res = f"👑 Jeet gaye! {_fmt_coins(win)} coins tumhare ({win // bet}x) ✨" if win else ""
     await safe_reply_text(update,
-                          f"âœ¨ {'  '.join(roll)} âœ¨\n\n{line}\n"
+                          f"✨ {'  '.join(roll)} ✨\n\n{line}\n"
                           + (f"{res}\n" if res else "")
-                          + f"ðŸ¤¥ Bag me ab {_fmt_coins(e['coins'])} coins bache", parse_mode="HTML")
+                          + f"🤥 Bag me ab {_fmt_coins(e['coins'])} coins bache", parse_mode="HTML")
 
 
-_RICH_STATUS = [(100000, "ðŸ‘‘ Crorepati"), (50000, "ðŸ’Ž Ameer"), (20000, "ðŸ’° Paisa hi paisa"),
-                (5000, "ðŸ˜Ž Thik-thak set"), (1000, "ðŸ™‚ Chalte-firte"), (0, "ðŸ¥º Gareeb")]
+_RICH_STATUS = [(100000, "👑 Crorepati"), (50000, "💎 Ameer"), (20000, "💰 Paisa hi paisa"),
+                (5000, "😎 Thik-thak set"), (1000, "🙂 Chalte-firte"), (0, "🥺 Gareeb")]
 
 
 def _rich_status(c: int) -> str:
     for lim, s in _RICH_STATUS:
         if c >= lim:
             return s
-    return "ðŸ¥º Gareeb"
+    return "🥺 Gareeb"
 
 
 def _rich_merge(rows: list) -> list:
-    """DB rows + live _econ (jo abhi flush nahi hua) â€” jo bada wahi count hota hai."""
+    """DB rows + live _econ (jo abhi flush nahi hua) — jo bada wahi count hota hai."""
     out = []
     for uid, c, nm in rows:
         c = int(c or 0)
@@ -2948,34 +2948,34 @@ def _rich_merge(rows: list) -> list:
 async def _rich_build(mode: str, chat) -> str:
     if mode == "grp":
         rows = _rich_merge(await adb(get_group_rich_db, chat.id, time.time() - 30 * 86400, 10))
-        head = f"ðŸ‘‘ <b>{html.escape((chat.title or 'Is group')[:40])} ke Richest</b>\n"
-        empty = "Is group ka data abhi nahi bana ðŸ¤·â€â™€ï¸ log baat karo aur /daily lo â€” 30 din ke active members hi list me aate hain ðŸ˜Š"
+        head = f"👑 <b>{html.escape((chat.title or 'Is group')[:40])} ke Richest</b>\n"
+        empty = "Is group ka data abhi nahi bana 🤷‍♀️ log baat karo aur /daily lo — 30 din ke active members hi list me aate hain 😊"
     else:
         rows = _rich_merge(await adb(get_rich_db, 10))
-        head = "ðŸŒ <b>All India Richest</b> â€” jitne groups me main hoon, sabka muqabla ek saath\n"
-        empty = "Abhi koi ameer nahi mila, pehle tum hi kama lo ðŸ˜Š"
+        head = "🌍 <b>All India Richest</b> — jitne groups me main hoon, sabka muqabla ek saath\n"
+        empty = "Abhi koi ameer nahi mila, pehle tum hi kama lo 😊"
     if not rows:
         return head + "\n" + empty
-    medals = ["ðŸ¥‡", "ðŸ¥ˆ", "ðŸ¥‰"]
+    medals = ["🥇", "🥈", "🥉"]
     lines = []
     for i, (uid, c, nm) in enumerate(rows):
         tag = medals[i] if i < 3 else f"<b>{i + 1}.</b>"
-        lines.append(f"{tag} {_mention(uid, nm)} â€” <b>{_fmt_coins(c)}</b> Â· {_rich_status(c)}")
-    return head + "\n" + "\n".join(lines) + "\n\nðŸ¤¥ List me aana hai? /daily lo, rob karo, baat karte raho ðŸ˜Š"
+        lines.append(f"{tag} {_mention(uid, nm)} — <b>{_fmt_coins(c)}</b> · {_rich_status(c)}")
+    return head + "\n" + "\n".join(lines) + "\n\n🤥 List me aana hai? /daily lo, rob karo, baat karte raho 😊"
 
 
 def _rich_kb(mode: str, is_group: bool):
     if not is_group:  # DM me group board hi nahi hota, button ki zaroorat nahi
         return None
-    btn = (InlineKeyboardButton("ðŸŒ Switch to All India Richest", callback_data="rich:all") if mode == "grp"
-           else InlineKeyboardButton("ðŸ‘¥ Switch to is group ke Richest", callback_data="rich:grp"))
+    btn = (InlineKeyboardButton("🌍 Switch to All India Richest", callback_data="rich:all") if mode == "grp"
+           else InlineKeyboardButton("👥 Switch to is group ke Richest", callback_data="rich:grp"))
     return InlineKeyboardMarkup([[btn]])
 
 
 async def rich_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """/rich: group me -> group ka board + toggle button; DM me -> All India board."""
     if not DATABASE_URL:
-        await update.message.reply_text("Coins ki list ke liye database chahiye, abhi set nahi hai ðŸ˜ª")
+        await update.message.reply_text("Coins ki list ke liye database chahiye, abhi set nahi hai 😪")
         return
     chat = update.effective_chat
     is_grp = chat.type in ("group", "supergroup")
@@ -3015,19 +3015,19 @@ async def games_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     me = update.effective_user
     e = await get_econ(me.id, me.first_name or "Dost")
     await update.message.reply_text(
-        "ðŸŽ® <b>Sneha ke Games â€” Full Guide</b>\n\n"
-        f"âœ¨ Tumhare bag me abhi <b>{_fmt_coins(e['coins'])}</b> coins hain\n\n"
-        "ðŸ’° <b>Coins kaise badhao</b>\n"
-        "â€¢ Mujhse baat karo â€” har message pe coins milte hain (chhupa rusta earning) âœ¨\n"
-        "â€¢ <code>/daily</code> â€” roz ka bonus 250+; streak jitna lamba, bonus utna bada (max 550/din) ðŸ”¥\n"
-        "â€¢ <code>/rob @naam</code> â€” kisi ke coins churao (group me, reply karke best). 40% safal, pakde gaye to 100-250 jurmana ðŸ¤¥\n"
-        "â€¢ <code>/slots 50</code> â€” casino: do same = 2x, teen same = 6x, ðŸ‘‘ðŸ‘‘ðŸ‘‘ = 10x jackpot ðŸŽ°\n"
-        "â€¢ Streak aur level up hone pe bonus coins ðŸ”¥\n\n"
-        "ðŸŽ¯ <b>Aur kya hai</b>\n"
-        "â€¢ <code>/coins</code> â€” apna wallet, streak, rob record\n"
-        "â€¢ <code>/rich</code> â€” group ke Richest (status ke saath); neeche button se ðŸŒ All India Richest ðŸ˜\n"
-        "â€¢ <code>/lb</code> â€” chat leaderboard\n\n"
-        "âš ï¸ Rule: har game ka apna cooldown hai (rob 30 min, slots 10 sec) â€” jaldi-jaldi nahi chalega ðŸ˜„",
+        "🎮 <b>Sneha ke Games — Full Guide</b>\n\n"
+        f"✨ Tumhare bag me abhi <b>{_fmt_coins(e['coins'])}</b> coins hain\n\n"
+        "💰 <b>Coins kaise badhao</b>\n"
+        "• Mujhse baat karo — har message pe coins milte hain (chhupa rusta earning) ✨\n"
+        "• <code>/daily</code> — roz ka bonus 250+; streak jitna lamba, bonus utna bada (max 550/din) 🔥\n"
+        "• <code>/rob @naam</code> — kisi ke coins churao (group me, reply karke best). 40% safal, pakde gaye to 100-250 jurmana 🤥\n"
+        "• <code>/slots 50</code> — casino: do same = 2x, teen same = 6x, 👑👑👑 = 10x jackpot 🎰\n"
+        "• Streak aur level up hone pe bonus coins 🔥\n\n"
+        "🎯 <b>Aur kya hai</b>\n"
+        "• <code>/coins</code> — apna wallet, streak, rob record\n"
+        "• <code>/rich</code> — group ke Richest (status ke saath); neeche button se 🌍 All India Richest 😏\n"
+        "• <code>/lb</code> — chat leaderboard\n\n"
+        "⚠️ Rule: har game ka apna cooldown hai (rob 30 min, slots 10 sec) — jaldi-jaldi nahi chalega 😄",
         parse_mode="HTML")
 
 
@@ -3039,10 +3039,10 @@ _vision_dead = {}            # model -> dead-until (is model ne image accept nah
 _groq_i = [0]
 _groq_cool = [0.0]
 
-MEDIA_BUSY_LINES = ["arre ek ek karke bhejo na ðŸ˜… pehla process ho jaane do", "itni jaldi jaldi? ruk jao thoda ðŸ˜ª"]
-VOICE_FAIL_LINES = ["yaar voice thik se samajh nahi aayi, ek baar phir bola na ðŸ™", "network ne beech me kaata, phir se voice note bhejo na ðŸ˜ª"]
-VOICE_SETUP_LINES = ["voice notes abhi sun nahi paati ðŸ˜ª thodi der me try karna, ya text me bolo"]
-PHOTO_FAIL_LINES = ["photo khulti hi nahi yaar, dobara bhejo na ðŸ˜ª", "hmm net ne kaam kiya hi nahi, phir se bhejo ðŸ™"]
+MEDIA_BUSY_LINES = ["arre ek ek karke bhejo na 😅 pehla process ho jaane do", "itni jaldi jaldi? ruk jao thoda 😪"]
+VOICE_FAIL_LINES = ["yaar voice thik se samajh nahi aayi, ek baar phir bola na 🙏", "network ne beech me kaata, phir se voice note bhejo na 😪"]
+VOICE_SETUP_LINES = ["voice notes abhi sun nahi paati 😪 thodi der me try karna, ya text me bolo"]
+PHOTO_FAIL_LINES = ["photo khulti hi nahi yaar, dobara bhejo na 😪", "hmm net ne kaam kiya hi nahi, phir se bhejo 🙏"]
 
 
 async def _download_tg_file(context, file_id: str) -> bytes | None:
@@ -3054,7 +3054,7 @@ async def _download_tg_file(context, file_id: str) -> bytes | None:
         add_bw("other", len(data) + 600)
         return data or None
     except Exception as e:
-        logger.warning(f"ðŸ“¥ media download fail: {str(e)[:100]}")
+        logger.warning(f"📥 media download fail: {str(e)[:100]}")
         return None
 
 
@@ -3073,13 +3073,13 @@ async def _stt_groq(audio: bytes) -> str | None:
         if r.status_code == 200:
             txt = (r.json().get("text") or "").strip()
             if txt:
-                logger.info(f"ðŸŽ™ï¸ Groq STT ok {len(audio)}B | {time.time() - t0:.1f}s")
+                logger.info(f"🎙️ Groq STT ok {len(audio)}B | {time.time() - t0:.1f}s")
             return txt or None
         if r.status_code == 429:
             _groq_cool[0] = time.time() + 30
-        logger.warning(f"ðŸŽ™ï¸ Groq STT [{r.status_code}]: {(r.text or '')[:100]}")
+        logger.warning(f"🎙️ Groq STT [{r.status_code}]: {(r.text or '')[:100]}")
     except Exception as e:
-        logger.warning(f"ðŸŽ™ï¸ Groq STT fail: {str(e)[:100]}")
+        logger.warning(f"🎙️ Groq STT fail: {str(e)[:100]}")
     return None
 
 
@@ -3095,9 +3095,9 @@ async def _stt_nv(audio: bytes) -> str | None:
         add_bw("groq", len(audio) + 800)
         if r.status_code == 200:
             return (r.json().get("text") or "").strip() or None
-        logger.warning(f"ðŸŽ™ï¸ NV-ASR [{r.status_code}]: {(r.text or '')[:100]}")
+        logger.warning(f"🎙️ NV-ASR [{r.status_code}]: {(r.text or '')[:100]}")
     except Exception as e:
-        logger.warning(f"ðŸŽ™ï¸ NV-ASR fail: {str(e)[:100]}")
+        logger.warning(f"🎙️ NV-ASR fail: {str(e)[:100]}")
     return None
 
 
@@ -3124,7 +3124,7 @@ async def _vision_reply(update, b64: str, mime: str, user_id: int) -> str | None
               + f"\n\n[ABHI USER ({user_name}) NE PHOTO BHEJI HAI. Photo dekh ke natural reaction do: jo dikh raha hai uski ek SPECIFIC cheez pakdo, "
                 "compliment ya mazak jo bhi fit ho. Photo ko 'is photo me...' aise describe mat karo, seedha reaction do. 1-2 chhoti lines, Roman Hinglish, aap se.]")
     cap = (getattr(update.message, "caption", "") or "").strip()
-    img_text = (f"user ne ye photo bheji hai aur sath me likha: '{cap[:150]}' â€” photo dekho, caption ki baat ka bhi dhyan rakho"
+    img_text = (f"user ne ye photo bheji hai aur sath me likha: '{cap[:150]}' — photo dekho, caption ki baat ka bhi dhyan rakho"
                 if cap else "ye photo bheji hai, dekho na")
     parts = [{"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}},
              {"type": "text", "text": img_text}]
@@ -3141,7 +3141,7 @@ async def _vision_reply(update, b64: str, mime: str, user_id: int) -> str | None
             try:
                 r = await _shared_http.post(f"{NV_BASE}/chat/completions", headers=_nv_headers(k), json=body, timeout=45.0)
             except Exception as e:
-                logger.warning(f"ðŸ–¼ï¸ vision {mid} network: {str(e)[:80]}")
+                logger.warning(f"🖼️ vision {mid} network: {str(e)[:80]}")
                 continue
             if r.status_code == 200:
                 try:
@@ -3153,14 +3153,14 @@ async def _vision_reply(update, b64: str, mime: str, user_id: int) -> str | None
                 ts[0] += 1
                 ts[1] += len(b64) // 3  # image ka andazan token hisaab
                 if txt:
-                    logger.info(f"ðŸ–¼ï¸ vision ok {mid.split('/')[-1]} | user {user_id}")
+                    logger.info(f"🖼️ vision ok {mid.split('/')[-1]} | user {user_id}")
                     return txt
                 continue
             if r.status_code == 400 and "image" in (r.text or "").lower():
                 _vision_dead[mid] = time.time() + 3600
-                logger.warning(f"ðŸ–¼ï¸ {mid} image accept nahi karta, 1h ke liye hata")
+                logger.warning(f"🖼️ {mid} image accept nahi karta, 1h ke liye hata")
                 break
-            logger.warning(f"ðŸ–¼ï¸ vision {mid} [{r.status_code}]: {(r.text or '')[:100]}")
+            logger.warning(f"🖼️ vision {mid} [{r.status_code}]: {(r.text or '')[:100]}")
     return None
 
 
@@ -3180,7 +3180,7 @@ async def _handle_voice_note(update, context, user_id: int) -> str | None:
     if not text_t:
         await safe_reply_text(update, random.choice(VOICE_FAIL_LINES))
         return None
-    logger.info(f"ðŸŽ™ï¸ voice user {user_id} -> '{text_t[:60]}'")
+    logger.info(f"🎙️ voice user {user_id} -> '{text_t[:60]}'")
     return f"[VOICE NOTE]: {text_t} (user ne ye voice note bola hai; normal baat ki tarah Roman Hinglish me jawab do)"
 
 
@@ -3212,7 +3212,7 @@ async def _handle_photo(update, context, user_id: int) -> bool:
                        chat_id=update.effective_chat.id)
         user_cap_count(user_id)
         await send_reply_bubbles(update, context, reply)
-        logger.info(f"ðŸ–¼ï¸ photo reply user {user_id} | {len(reply)} ch")
+        logger.info(f"🖼️ photo reply user {user_id} | {len(reply)} ch")
         return True
     finally:
         tt.cancel()
@@ -3296,9 +3296,9 @@ async def _bio_check(update, context, chat, user_id) -> bool:
             if count < 1:
                 await safe_reply_text(
                     update,
-                    '<tg-emoji emoji-id="5371007876691138460">ðŸ¥¹</tg-emoji> <b>Baby, please remove the Telegram link from your bio!</b>\n'
-                    '<tg-emoji emoji-id="5372811453717813644">ðŸ˜¡</tg-emoji> <b>Promotion is not allowed here.</b>\n\n'
-                    '<tg-emoji emoji-id="5217614738917173774">ðŸ™</tg-emoji> @admin check please!',
+                    '<tg-emoji emoji-id="5371007876691138460">🥹</tg-emoji> <b>Baby, please remove the Telegram link from your bio!</b>\n'
+                    '<tg-emoji emoji-id="5372811453717813644">😡</tg-emoji> <b>Promotion is not allowed here.</b>\n\n'
+                    '<tg-emoji emoji-id="5217614738917173774">🙏</tg-emoji> @admin check please!',
                     parse_mode="HTML")
                 user_warning_count[user_id] = count + 1
                 await save_bio_state_async(user_id, True, count + 1)
@@ -3357,7 +3357,7 @@ async def _handle_inner(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     if flood == "cooldown":
         return
     if flood == "flood":
-        await safe_reply_text(update, "Ruko ruko baby! ðŸ˜¤ Itni jaldi kya hai? 2 minute baad aana!")
+        await safe_reply_text(update, "Ruko ruko baby! 😤 Itni jaldi kya hai? 2 minute baad aana!")
         return
 
     if is_group and text and not text.startswith("/"):
@@ -3429,7 +3429,7 @@ async def _handle_inner(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             blocked, first = user_cap_status(user_id)
             if blocked:
                 if first and chat.type == "private":
-                    await safe_reply_text(update, "aaj ki baatein yahin tak, thodi thak gayi hoon ðŸ˜´ kal phir milte hain, tab tak aaram kijiye ðŸ™")
+                    await safe_reply_text(update, "aaj ki baatein yahin tak, thodi thak gayi hoon 😴 kal phir milte hain, tab tak aaram kijiye 🙏")
                 return
             gap = await touch_user(user_id, chat.type == "private")
             history = await get_history_async(user_id)
@@ -3466,28 +3466,28 @@ async def _handle_inner(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 # WELCOME / MEMBERSHIP
 # ============================================================
 WELCOME_MESSAGES = [
-    '{name} hello welcome hai aapka! Kaise ho? <tg-emoji emoji-id="6143155267509948558">âœ¨</tg-emoji>',
-    '{name} welcome! Kya haal chaal hain? <tg-emoji emoji-id="6143155267509948558">âœ¨</tg-emoji>',
-    'Woow {name} aa gaye, swagat hai aapka! <tg-emoji emoji-id="5801018335919347111">ðŸŽ‰</tg-emoji>',
-    '{name} arey aap aa gaye! Welcome to the group <tg-emoji emoji-id="6332617871348210023">ðŸŒ¸</tg-emoji>',
-    'Hii {name}! Group me swagat hai tumhara <tg-emoji emoji-id="5801018335919347111">ðŸŽ‰</tg-emoji>',
-    '{name} welcome welcome! Mazaa aayega ab yahan <tg-emoji emoji-id="6143155267509948558">âœ¨</tg-emoji>',
-    'Oye {name} aa gaya! Kaisa hai tu? <tg-emoji emoji-id="6143155267509948558">âœ¨</tg-emoji>',
-    '{name} ji aapka hardik swagat hai group me! <tg-emoji emoji-id="6332617871348210023">ðŸŒ¸</tg-emoji>',
-    'Naya member! {name} welcome to the family <tg-emoji emoji-id="5801018335919347111">ðŸŽ‰</tg-emoji>',
-    '{name} hey! Kaise ho, sab badhiya? <tg-emoji emoji-id="6143155267509948558">âœ¨</tg-emoji>',
-    'Welcome {name}! Ab masti shuru hogi <tg-emoji emoji-id="6318642082126763758">ðŸ˜˜</tg-emoji>',
-    '{name} aa gaye aap! Group me maza aayega ab <tg-emoji emoji-id="6334360245090915308">ðŸ”¥</tg-emoji>',
-    'Hello {name}! Group join karne ke liye shukriya <tg-emoji emoji-id="6143155267509948558">âœ¨</tg-emoji>',
-    '{name} welcome! Sabse mil lo, sab friendly hain yahan <tg-emoji emoji-id="6332617871348210023">ðŸŒ¸</tg-emoji>',
-    'Are wah {name}! Swagat hai tumhara yahan <tg-emoji emoji-id="6143155267509948558">âœ¨</tg-emoji>',
-    '{name} kaise ho? Welcome to our group! <tg-emoji emoji-id="6143155267509948558">âœ¨</tg-emoji>',
-    'Yayy {name} aa gaye! Ab group aur mazedaar <tg-emoji emoji-id="5801018335919347111">ðŸŽ‰</tg-emoji>',
-    '{name} welcome dost! Enjoy karo yahan <tg-emoji emoji-id="6332617871348210023">ðŸŒ¸</tg-emoji>',
-    'Hey {name}! Naye member ka swagat hai <tg-emoji emoji-id="5801018335919347111">ðŸŽ‰</tg-emoji>',
-    '{name} aapka is group me dil se swagat hai! <tg-emoji emoji-id="6318642082126763758">ðŸ˜˜</tg-emoji>',
-    'Salaam {name}! Group me aane ke liye welcome <tg-emoji emoji-id="6332617871348210023">ðŸŒ¸</tg-emoji>',
-    '{name} welcome yaar! Kaisa chal raha hai sab? <tg-emoji emoji-id="6334360245090915308">ðŸ”¥</tg-emoji>',
+    '{name} hello welcome hai aapka! Kaise ho? <tg-emoji emoji-id="6143155267509948558">✨</tg-emoji>',
+    '{name} welcome! Kya haal chaal hain? <tg-emoji emoji-id="6143155267509948558">✨</tg-emoji>',
+    'Woow {name} aa gaye, swagat hai aapka! <tg-emoji emoji-id="5801018335919347111">🎉</tg-emoji>',
+    '{name} arey aap aa gaye! Welcome to the group <tg-emoji emoji-id="6332617871348210023">🌸</tg-emoji>',
+    'Hii {name}! Group me swagat hai tumhara <tg-emoji emoji-id="5801018335919347111">🎉</tg-emoji>',
+    '{name} welcome welcome! Mazaa aayega ab yahan <tg-emoji emoji-id="6143155267509948558">✨</tg-emoji>',
+    'Oye {name} aa gaya! Kaisa hai tu? <tg-emoji emoji-id="6143155267509948558">✨</tg-emoji>',
+    '{name} ji aapka hardik swagat hai group me! <tg-emoji emoji-id="6332617871348210023">🌸</tg-emoji>',
+    'Naya member! {name} welcome to the family <tg-emoji emoji-id="5801018335919347111">🎉</tg-emoji>',
+    '{name} hey! Kaise ho, sab badhiya? <tg-emoji emoji-id="6143155267509948558">✨</tg-emoji>',
+    'Welcome {name}! Ab masti shuru hogi <tg-emoji emoji-id="6318642082126763758">😘</tg-emoji>',
+    '{name} aa gaye aap! Group me maza aayega ab <tg-emoji emoji-id="6334360245090915308">🔥</tg-emoji>',
+    'Hello {name}! Group join karne ke liye shukriya <tg-emoji emoji-id="6143155267509948558">✨</tg-emoji>',
+    '{name} welcome! Sabse mil lo, sab friendly hain yahan <tg-emoji emoji-id="6332617871348210023">🌸</tg-emoji>',
+    'Are wah {name}! Swagat hai tumhara yahan <tg-emoji emoji-id="6143155267509948558">✨</tg-emoji>',
+    '{name} kaise ho? Welcome to our group! <tg-emoji emoji-id="6143155267509948558">✨</tg-emoji>',
+    'Yayy {name} aa gaye! Ab group aur mazedaar <tg-emoji emoji-id="5801018335919347111">🎉</tg-emoji>',
+    '{name} welcome dost! Enjoy karo yahan <tg-emoji emoji-id="6332617871348210023">🌸</tg-emoji>',
+    'Hey {name}! Naye member ka swagat hai <tg-emoji emoji-id="5801018335919347111">🎉</tg-emoji>',
+    '{name} aapka is group me dil se swagat hai! <tg-emoji emoji-id="6318642082126763758">😘</tg-emoji>',
+    'Salaam {name}! Group me aane ke liye welcome <tg-emoji emoji-id="6332617871348210023">🌸</tg-emoji>',
+    '{name} welcome yaar! Kaisa chal raha hai sab? <tg-emoji emoji-id="6334360245090915308">🔥</tg-emoji>',
 ]
 
 
@@ -3589,7 +3589,7 @@ async def bot_membership_update(update: Update, context: ContextTypes.DEFAULT_TY
             await delete_active_group_async(chat.id)
             chat_admin_cache.pop(chat.id, None)
             _welcomed_users.pop(chat.id, None)
-            logger.info(f"ðŸ—‘ï¸ Bot {new} from group {chat.id} ({chat.title})")
+            logger.info(f"🗑️ Bot {new} from group {chat.id} ({chat.title})")
         elif new in ("member", "administrator") and old in ("left", "kicked", "banned"):
             await save_active_group_async(chat.id, chat.title or "Unknown Group")
             chat_admin_cache.pop(chat.id, None)
@@ -3679,7 +3679,7 @@ async def proactive_checkin_watcher(bot):
                         ents = build_premium_emoji_entities(text, CHAT_PREMIUM_EMOJIS)
                         await bot.send_message(chat_id=uid, text=text, entities=ents or None)
                         update_history(uid, None, text)
-                        logger.info(f"ðŸ’Œ Check-in bheja {uid}")
+                        logger.info(f"💌 Check-in bheja {uid}")
                     except Forbidden:
                         await adb(mark_checkin, uid, True)
                     except Exception as e:
@@ -3761,7 +3761,7 @@ async def heartbeat_watcher():
             if n % 10 == 0:
                 prune_caches()
                 since = (time.time() - _last_update_ts) / 60 if _last_update_ts else -1
-                logger.info(f"ðŸ§  RAM {rss:.0f} MB | chats {len(conversation_memory)} | tasks {len(asyncio.all_tasks())} | aakhri update {since:.0f} min pehle")
+                logger.info(f"🧠 RAM {rss:.0f} MB | chats {len(conversation_memory)} | tasks {len(asyncio.all_tasks())} | aakhri update {since:.0f} min pehle")
             if rss > 430 and DATABASE_URL and n % 5 == 0:
                 prune_caches()
                 await adb(log_event_db, "high_ram", f"{rss:.0f} MB (limit 512), caches saaf kiye")
@@ -3770,24 +3770,24 @@ async def heartbeat_watcher():
 
 
 def _fmt_probe(x: dict) -> str:
-    return (f"âœ… {x['id']} ({x['dt']:.1f}s)" if x["ok"] else f"âŒ {x['id']} {x['err']}")
+    return (f"✅ {x['id']} ({x['dt']:.1f}s)" if x["ok"] else f"❌ {x['id']} {x['err']}")
 
 
 async def diag_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Owner: catalog ke top candidates ko LIVE test karke pool dobara banata hai. Reply na aane ka kaaran turant dikhta hai."""
     if OWNER_ID and update.effective_user.id != OWNER_ID:
         return
-    msg = await update.message.reply_text("ðŸ”§ Models test ho rahe hain (15-30 sec)...")
+    msg = await update.message.reply_text("🔧 Models test ho rahe hain (15-30 sec)...")
     for st in _nv_state.values():  # fresh nazar: purane dead/cooldown hata do
         st["dead"] = st["cool"] = 0.0
     results = await nv_probe_pool(force=True)
-    lines = [f"ðŸ”§ Diag | NVIDIA keys {len(NVIDIA_API_KEYS)} | Gemini backup {len(GEMINI_API_KEYS)} | catalog {len(_nv['catalog'])} models | DB {'OK' if DATABASE_URL else 'NAHI SET'}"]
+    lines = [f"🔧 Diag | NVIDIA keys {len(NVIDIA_API_KEYS)} | Gemini backup {len(GEMINI_API_KEYS)} | catalog {len(_nv['catalog'])} models | DB {'OK' if DATABASE_URL else 'NAHI SET'}"]
     lines += [_fmt_probe(x) for x in results] or ["(pool env NV_CHAT_MODELS se fix hai, test skip)"]
-    lines += [f"\nðŸ’¬ Chat pool: {', '.join(_nv['chat']) or 'KHALI âš ï¸'}", f"âš¡ Small: {', '.join(_nv['small']) or '-'}"]
-    lines.append("ðŸŒ External: " + (", ".join(f"{p['name']}={p['model']}" for p in _ext_providers) or "set nahi"))
+    lines += [f"\n💬 Chat pool: {', '.join(_nv['chat']) or 'KHALI ⚠️'}", f"⚡ Small: {', '.join(_nv['small']) or '-'}"]
+    lines.append("🌐 External: " + (", ".join(f"{p['name']}={p['model']}" for p in _ext_providers) or "set nahi"))
     stt_txt = f"Groq {len(GROQ_API_KEYS)} key" if GROQ_API_KEYS else ("NV-ASR" if NV_ASR_URL else "off")
-    lines.append(f"ðŸŽ™ï¸ Media: STT {stt_txt} | Vision: {VISION_MODEL or NV_PRIMARY_MODEL}")
-    lines.append(f"âš ï¸ Aakhri fail: {_last_fail['msg'] or 'koi nahi'}")
+    lines.append(f"🎙️ Media: STT {stt_txt} | Vision: {VISION_MODEL or NV_PRIMARY_MODEL}")
+    lines.append(f"⚠️ Aakhri fail: {_last_fail['msg'] or 'koi nahi'}")
     await msg.edit_text("\n".join(lines)[:4000])
 
 
@@ -3796,9 +3796,9 @@ async def boot_test():
     await asyncio.sleep(2)
     await nv_ensure_ready()
     if _nv["chat"]:
-        logger.info(f"âœ… Boot: {len(_nv['chat'])} chat model(s) ready, {len(NVIDIA_API_KEYS)} key(s) â†’ ~{len(_nv['chat']) * len(NVIDIA_API_KEYS) * NV_RPM} req/min capacity, {NV_CONC_PER_KEY}/key concurrent")
+        logger.info(f"✅ Boot: {len(_nv['chat'])} chat model(s) ready, {len(NVIDIA_API_KEYS)} key(s) → ~{len(_nv['chat']) * len(NVIDIA_API_KEYS) * NV_RPM} req/min capacity, {NV_CONC_PER_KEY}/key concurrent")
     else:
-        logger.error(f"âŒ Boot: koi chat model nahi mila! {_last_fail['msg']}")
+        logger.error(f"❌ Boot: koi chat model nahi mila! {_last_fail['msg']}")
 
 
 async def health_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -3806,7 +3806,7 @@ async def health_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         return
     rows = await adb(get_events_db, 8) if DATABASE_URL else []
     ev = "\n".join(f"{datetime.fromtimestamp(t, IST).strftime('%d %b %I:%M%p')} | {k} | {i}" for t, k, i in rows) or "abhi koi event nahi"
-    await update.message.reply_text(f"ðŸ©º Health\nRAM: {rss_mb():.0f} MB / 512\nUptime: {(time.time() - BOOT_TS) / 60:.0f} min\n"
+    await update.message.reply_text(f"🩺 Health\nRAM: {rss_mb():.0f} MB / 512\nUptime: {(time.time() - BOOT_TS) / 60:.0f} min\n"
                                     f"Tasks: {len(asyncio.all_tasks())} | Chats RAM: {len(conversation_memory)}\n"
                                     f"Mode: {'polling' if USE_POLLING or not os.environ.get('RENDER_EXTERNAL_URL') else 'webhook'} | updates (boot se): {_updates_total} | "
                                     f"aakhri update: {((time.time() - _last_update_ts) / 60 if _last_update_ts else -1):.0f} min pehle\n\nEvents (naye pehle):\n{ev}"[:4000])
@@ -3828,14 +3828,14 @@ async def compare_command(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         try:
             r = await _shared_http.post(f"{NV_BASE}/chat/completions", headers=_nv_headers(0), json=body, timeout=40.0)
             if r.status_code != 200:
-                return f"âŒ {mid.split('/')[-1]} [{r.status_code}]"
+                return f"❌ {mid.split('/')[-1]} [{r.status_code}]"
             out = re.sub(r"<think>[\s\S]*?</think>", "", (r.json()["choices"][0]["message"].get("content") or "")).strip()
-            return f"ðŸ§  {mid.split('/')[-1]} ({time.time() - t0:.1f}s, {len(out.split())} words)\n{out[:400] or '(khali)'}"
+            return f"🧠 {mid.split('/')[-1]} ({time.time() - t0:.1f}s, {len(out.split())} words)\n{out[:400] or '(khali)'}"
         except Exception as e:
-            return f"âŒ {mid.split('/')[-1]}: {type(e).__name__}"
+            return f"❌ {mid.split('/')[-1]}: {type(e).__name__}"
 
     results = await asyncio.gather(*[one(m) for m in _nv["chat"][:4]])
-    await update.message.reply_text((f"ðŸ’¬ \"{text}\"\n\n" + "\n\n".join(results))[:4000])
+    await update.message.reply_text((f"💬 \"{text}\"\n\n" + "\n\n".join(results))[:4000])
 
 
 async def models_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -3849,46 +3849,46 @@ async def models_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             sts = [_ust((k, m)) for k in range(len(NVIDIA_API_KEYS))]
             dead = all(x["dead"] > now for x in sts)
             cool = all(x["cool"] > now for x in sts)
-            rows.append(f"â€¢ {m} {'â˜ ï¸ dead' if dead else 'â„ï¸ cooldown' if cool else 'âœ…'} | {sum(x['req'] for x in sts)} req")
+            rows.append(f"• {m} {'☠️ dead' if dead else '❄️ cooldown' if cool else '✅'} | {sum(x['req'] for x in sts)} req")
         key_rows = " | ".join(f"key-{k + 1}: {sum(_ust((k, m))['req'] for m in set(_nv['chat']) | set(_nv['small']))} req"
                               for k in range(len(NVIDIA_API_KEYS)))
-        await update.message.reply_text(f"ðŸ§  NVIDIA Models\nðŸ”‘ Keys: {len(NVIDIA_API_KEYS)} | ðŸ“š Catalog: {len(_nv['catalog'])} | ðŸ“ˆ Aaj req: {_nv_req_today}\n"
-                                        f"âš–ï¸ Key load (aaj): {key_rows}\n"
-                                        + ("\n".join(rows) or "pool abhi khali hai (/diag chalao)") + f"\nâš ï¸ Last fail: {_last_fail['msg'] or 'none'}")
+        await update.message.reply_text(f"🧠 NVIDIA Models\n🔑 Keys: {len(NVIDIA_API_KEYS)} | 📚 Catalog: {len(_nv['catalog'])} | 📈 Aaj req: {_nv_req_today}\n"
+                                        f"⚖️ Key load (aaj): {key_rows}\n"
+                                        + ("\n".join(rows) or "pool abhi khali hai (/diag chalao)") + f"\n⚠️ Last fail: {_last_fail['msg'] or 'none'}")
         return
     if OWNER_ID and uid != OWNER_ID:
-        await update.message.reply_text("âŒ Ye sirf owner ke liye hai.")
+        await update.message.reply_text("❌ Ye sirf owner ke liye hai.")
         return
     if args[0] == "list":
         cands = sorted([i for i in _nv["catalog"] if not _NV_BLACKLIST.search(i)], key=lambda i: (-_nv_score(i), i))
-        await update.message.reply_text(("ðŸ“š Chat jaise models (score ke hisaab se):\n" + "\n".join(f"{_nv_score(i)} | {i}" for i in cands))[:4000])
+        await update.message.reply_text(("📚 Chat jaise models (score ke hisaab se):\n" + "\n".join(f"{_nv_score(i)} | {i}" for i in cands))[:4000])
     elif args[0] in ("refresh", "reload"):
         for st in _nv_state.values():
             st["dead"] = st["cool"] = 0.0
         res = await nv_probe_pool(force=True)
-        await update.message.reply_text("âœ… Pool refresh\n" + "\n".join(_fmt_probe(x) for x in res)[:3000] + f"\n\nðŸ’¬ Chat: {', '.join(_nv['chat']) or '-'}\nâš¡ Small: {', '.join(_nv['small']) or '-'}")
+        await update.message.reply_text("✅ Pool refresh\n" + "\n".join(_fmt_probe(x) for x in res)[:3000] + f"\n\n💬 Chat: {', '.join(_nv['chat']) or '-'}\n⚡ Small: {', '.join(_nv['small']) or '-'}")
     elif args[0] == "use" and len(args) > 1:
         target = args[1].strip()
         x = await _nv_probe_one(target)
         if not x["ok"]:
-            await update.message.reply_text(f"âŒ {target} chal nahi raha: {x['err']}")
+            await update.message.reply_text(f"❌ {target} chal nahi raha: {x['err']}")
             return
         for k in range(len(NVIDIA_API_KEYS)):
             _ust((k, target))["dead"] = 0.0
         _nv["chat"] = ([target] + [m for m in _nv["chat"] if m != target])[:max(NV_POOL_SIZE, 1)]
-        await update.message.reply_text(f"âœ… {target} ab sabse upar ({x['dt']:.1f}s)\nðŸ’¬ Chat pool: {', '.join(_nv['chat'])}\n(Restart ke baad ye wapas auto-select hoga; pakka karne ke liye NV_CHAT_MODELS env me daalo)")
+        await update.message.reply_text(f"✅ {target} ab sabse upar ({x['dt']:.1f}s)\n💬 Chat pool: {', '.join(_nv['chat'])}\n(Restart ke baad ye wapas auto-select hoga; pakka karne ke liye NV_CHAT_MODELS env me daalo)")
     else:
         await update.message.reply_text("Use: /models | /models list | /models refresh | /models use <model-id>")
 
 
 async def main() -> None:
-    logger.info(f"ðŸš€ Sneha start | NVIDIA keys {len(NVIDIA_API_KEYS)} | Gemini backup keys {len(GEMINI_API_KEYS)} | pool size {NV_POOL_SIZE} | rpm/model {NV_RPM} | user cap {USER_DAILY_CAP}/din | group: random + tag/mention pe, apas ki baat pe silent | media: STT {'Groq' if GROQ_API_KEYS else ('NV-ASR' if NV_ASR_URL else 'off')} | vision {VISION_MODEL or NV_PRIMARY_MODEL}")
+    logger.info(f"🚀 Sneha start | NVIDIA keys {len(NVIDIA_API_KEYS)} | Gemini backup keys {len(GEMINI_API_KEYS)} | pool size {NV_POOL_SIZE} | rpm/model {NV_RPM} | user cap {USER_DAILY_CAP}/din | group: random + tag/mention pe, apas ki baat pe silent | media: STT {'Groq' if GROQ_API_KEYS else ('NV-ASR' if NV_ASR_URL else 'off')} | vision {VISION_MODEL or NV_PRIMARY_MODEL}")
     await adb(init_db)
     if DATABASE_URL:
         prev = await adb(get_heartbeat_db)
         if prev:
             gap = (time.time() - prev[0]) / 60
-            oom = " | âš ï¸ pichla RAM bahut high tha, OOM jaisa" if prev[1] > 430 else ""
+            oom = " | ⚠️ pichla RAM bahut high tha, OOM jaisa" if prev[1] > 430 else ""
             await adb(log_event_db, "boot", f"pichla process {gap:.1f} min pehle tak zinda tha, last RAM {prev[1]:.0f} MB{oom}")
         else:
             await adb(log_event_db, "boot", "pehli baar")
@@ -3957,7 +3957,7 @@ async def main() -> None:
                 try:
                     await application.process_update(upd)
                 except Exception as e:
-                    logger.error(f"ðŸ”¥ process_update crashed: {e}", exc_info=e)
+                    logger.error(f"🔥 process_update crashed: {e}", exc_info=e)
 
             async def tg_webhook(r: Request) -> PlainTextResponse:
                 if r.headers.get("x-telegram-bot-api-secret-token") != secret:
@@ -3969,7 +3969,7 @@ async def main() -> None:
                 if update_age_seconds(upd) > STALE_SECONDS:
                     _stale_dropped += 1  # downtime ka purana backlog: bina kuch kiye 200 OK
                     if _stale_dropped % 100 == 1:
-                        logger.info(f"ðŸ—‘ï¸ Purane updates drop ho rahe hain (ab tak {_stale_dropped})")
+                        logger.info(f"🗑️ Purane updates drop ho rahe hain (ab tak {_stale_dropped})")
                     return PlainTextResponse("OK")
                 _spawn(_process_update_safe(upd))
                 return PlainTextResponse("OK")
@@ -3983,7 +3983,7 @@ async def main() -> None:
                 except Exception as e:
                     if attempt == 5:
                         raise
-                    logger.warning(f"â³ initialize fail ({attempt + 1}/6): {e} â€” 5s me dobara")
+                    logger.warning(f"⏳ initialize fail ({attempt + 1}/6): {e} — 5s me dobara")
                     await asyncio.sleep(5)
             await application.start()
             # Downtime ke baad bada backlog ho toh startup pe hi saaf kar do (wo sab purane hain, 3 min se upar wale ignore hote hi hain)
@@ -3991,7 +3991,7 @@ async def main() -> None:
             try:
                 pending = (await application.bot.get_webhook_info()).pending_update_count or 0
                 drop = pending > int(os.getenv("DROP_BACKLOG_OVER", "150"))
-                logger.info(f"ðŸ“¬ Pending updates: {pending}" + (" -> bada backlog, drop kar raha hoon" if drop else ""))
+                logger.info(f"📬 Pending updates: {pending}" + (" -> bada backlog, drop kar raha hoon" if drop else ""))
             except Exception as e:
                 logger.warning(f"webhook info fail: {e}")
             for attempt in range(6):  # flood control / network error pe crash nahi, retry
@@ -4025,7 +4025,7 @@ async def main() -> None:
                                    f"error: {str(info.last_error_message)[:80]}" if err_recent else f"{pending} pending par update nahi aa rahe")
                             await application.bot.set_webhook(url=expected, allowed_updates=allowed, secret_token=secret, max_connections=20)
                             last_reset = now
-                            logger.warning(f"ðŸ” Webhook dobara set kiya ({why})")
+                            logger.warning(f"🔁 Webhook dobara set kiya ({why})")
                             await adb(log_event_db, "webhook_reset", why)
                     except RetryAfter as e:
                         await asyncio.sleep(e.retry_after + 1)
@@ -4058,7 +4058,7 @@ async def main() -> None:
                 except Exception as e:
                     if attempt == 5:
                         raise
-                    logger.warning(f"â³ initialize fail ({attempt + 1}/6): {e} â€” 5s me dobara")
+                    logger.warning(f"⏳ initialize fail ({attempt + 1}/6): {e} — 5s me dobara")
                     await asyncio.sleep(5)
             await application.bot.delete_webhook(drop_pending_updates=True)
             await application.start()
@@ -4082,7 +4082,7 @@ if __name__ == "__main__":
         except (KeyboardInterrupt, SystemExit):
             break
         except Exception as e:
-            logger.error(f"ðŸ”¥ main() crashed, restarting in 5s: {e}", exc_info=e)
+            logger.error(f"🔥 main() crashed, restarting in 5s: {e}", exc_info=e)
             try:
                 log_event_db("crash", repr(e)[:250])
             except Exception:
